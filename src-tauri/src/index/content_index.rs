@@ -32,22 +32,20 @@ pub fn ensure_table(conn: &Connection) -> Result<()> {
 }
 
 /// Fully replace a subtree's contents in the index (in a single transaction).
-pub fn replace_subtree(conn: &mut Connection, root: &str, rows: &[ContentRow]) -> Result<()> {
+pub(crate) fn replace_subtree_in_transaction(conn: &Connection, root: &str, rows: &[ContentRow]) -> Result<()> {
     let root = normalize(root);
     let root = root.as_str();
     let (_, prefix, upper) = subtree_bounds(root);
-    let tx = conn.transaction()?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM content_fts WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
         (root, &prefix, &upper),
     )?;
     {
-        let mut stmt = tx.prepare("INSERT INTO content_fts (path, body) VALUES (?1, ?2)")?;
+        let mut stmt = conn.prepare("INSERT INTO content_fts (path, body) VALUES (?1, ?2)")?;
         for r in rows {
             stmt.execute((&normalize(&r.path), &r.body))?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

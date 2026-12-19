@@ -74,27 +74,21 @@ pub fn replace_derived_for_src(
 /// Full replacement of a subtree's derived edges (after a full reindex).
 /// All non-manual edges originating in the subtree are deleted and the new ones
 /// inserted — in a single transaction. Manual links are preserved.
-pub fn replace_derived_subtree(
-    conn: &mut Connection,
-    root: &str,
-    edges: &[(String, String, String)],
-) -> Result<()> {
+pub(crate) fn replace_derived_subtree_in_transaction(conn: &Connection, root: &str, edges: &[(String, String, String)]) -> Result<()> {
     let root = normalize(root);
     let root = root.as_str();
     let (_, prefix, upper) = subtree_bounds(root);
-    let tx = conn.transaction()?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM file_edges WHERE kind <> 'manual' AND (src = ?1 OR (src >= ?2 AND src < ?3))",
         (root, &prefix, &upper),
     )?;
     {
         let mut stmt =
-            tx.prepare("INSERT OR IGNORE INTO file_edges (src, dst, kind) VALUES (?1, ?2, ?3)")?;
+            conn.prepare("INSERT OR IGNORE INTO file_edges (src, dst, kind) VALUES (?1, ?2, ?3)")?;
         for (s, d, k) in edges {
             stmt.execute((&normalize(s), &normalize(d), k))?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

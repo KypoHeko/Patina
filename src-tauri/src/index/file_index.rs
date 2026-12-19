@@ -20,16 +20,22 @@ pub struct IndexRow {
 
 /// Fully replace the `root` subtree in the index (in a single transaction).
 pub fn replace_subtree(conn: &mut Connection, root: &str, rows: &[IndexRow]) -> Result<()> {
+    let tx = conn.transaction()?;
+    replace_subtree_in_transaction(&tx, root, rows)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn replace_subtree_in_transaction(conn: &Connection, root: &str, rows: &[IndexRow]) -> Result<()> {
     let root = normalize(root);
     let root = root.as_str();
     let (_, prefix, upper) = subtree_bounds(root);
-    let tx = conn.transaction()?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM file_index WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
         (root, &prefix, &upper),
     )?;
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = conn.prepare(
             "INSERT OR REPLACE INTO file_index
              (path, name, name_lower, is_dir, size, mtime, ext)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -46,7 +52,6 @@ pub fn replace_subtree(conn: &mut Connection, root: &str, rows: &[IndexRow]) -> 
             ))?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

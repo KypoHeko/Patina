@@ -243,11 +243,7 @@ pub(crate) fn build_all(app: &AppHandle, root: &str, content: bool) -> Result<()
             }
         }
     }
-    {
-        let mut conn = state.db()?;
-        file_index::replace_subtree(&mut conn, root, &rows)?;
-    }
-    if content {
+    let derived = if content {
         // Building edges can take noticeable time — a separate UI phase;
         // build_edges emits incremental progress internally.
         let _ = app.emit(
@@ -255,12 +251,27 @@ pub(crate) fn build_all(app: &AppHandle, root: &str, content: bool) -> Result<()
             serde_json::json!({ "root": root, "count": 0, "total": content_rows.len(), "phase": "relations" }),
         );
         // Content + link edges are built from the same read bodies.
-        let edges = build_edges(app, root, &content_rows, &rows);
-        let mut conn = state.db()?;
-        content_index::ensure_table(&conn)?;
-        content_index::replace_subtree(&mut conn, root, &content_rows)?;
-        edges::replace_derived_subtree(&mut conn, root, &edges)?;
+        Some(build_edges(app, root, &content_rows, &rows))
+    } else { None };
+    let mut conn = state.db()?;
+    publish_index(&mut conn, root, &rows, derived.as_ref().map(|edges| (content_rows.as_slice(), edges.as_slice())))
+}
+
+/// Publish one complete scan as one SQLite transaction. No reader can see
+/// file names from the new generation together with content from a failed
+/// generation. A name-only build intentionally does not replace content.
+fn publish_index(
+    conn: &mut rusqlite::Connection, root: &str, rows: &[IndexRow],
+    content: Option<(&[content_index::ContentRow], &[(String,String,String)])>,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    file_index::replace_subtree_in_transaction(&tx, root, rows)?;
+    if let Some((bodies, derived)) = content {
+        content_index::ensure_table(&tx)?;
+        content_index::replace_subtree_in_transaction(&tx, root, bodies)?;
+        edges::replace_derived_subtree_in_transaction(&tx, root, derived)?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -395,6 +406,43 @@ fn ext_lower(path: &str) -> String {
 mod tests {
     use super::{plan_index, IndexPlan};
     use crate::index::text_detect::sample_looks_textual;
+
+    #[test]
+    fn atomic_index_publish_rolls_back_all_tables() {
+        use super::{publish_index, IndexRow, content_index};
+        use crate::index::path_key::normalize;
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../index/schema/0004_relationships.sql")).unwrap();
+        conn.execute_batch(include_str!("../index/schema/0005_file_index.sql")).unwrap();
+        conn.execute_batch(include_str!("../index/schema/0006_file_edges.sql")).unwrap();
+        let root = "root";
+        let old = normalize("root/old.txt");
+        let new = normalize("root/new.txt");
+        let row = |path: &str| IndexRow {path:path.into(),name:path.into(),is_dir:false,size:1,mtime:None,ext:None};
+        let body = |path: &str| content_index::ContentRow {path:path.into(),body:path.into()};
+        publish_index(&mut conn,root,&[row(&old)],Some((&[body(&old)],&[(old.clone(),"peer".into(),"link".into())]))).unwrap();
+        conn.execute("INSERT INTO file_edges(src,dst,kind) VALUES (?1,'peer','manual')",[&old]).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_edges BEFORE INSERT ON file_edges WHEN NEW.kind='link' BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+        assert!(publish_index(&mut conn,root,&[row(&new)],Some((&[body(&new)],&[(new.clone(),"peer".into(),"link".into())]))).is_err());
+        for table in ["file_index","content_fts"] {
+            let path: String = conn.query_row(&format!("SELECT path FROM {table}"),[],|r|r.get(0)).unwrap();
+            assert_eq!(path,old);
+            assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        }
+        let src: String = conn.query_row("SELECT src FROM file_edges WHERE kind='link'",[],|r|r.get(0)).unwrap();
+        assert_eq!(src,old);
+        conn.execute_batch("DROP TRIGGER reject_edges").unwrap();
+        publish_index(&mut conn,root,&[row(&new)],Some((&[body(&new)],&[(new.clone(),"peer".into(),"link".into())]))).unwrap();
+        let src: String = conn.query_row("SELECT src FROM file_edges WHERE kind='link'",[],|r|r.get(0)).unwrap();
+        assert_eq!(src,new);
+        for table in ["file_index","content_fts"] {
+            let path: String = conn.query_row(&format!("SELECT path FROM {table}"),[],|r|r.get(0)).unwrap();
+            assert_eq!(path,new);
+            assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        }
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_edges WHERE kind='link'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_edges WHERE kind='manual'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
 
     #[test]
     fn sample_looks_textual_separates_text_from_binary() {

@@ -6,9 +6,11 @@
 /// index/PK, compared byte-wise (BINARY collation). `sep` is needed by callers
 /// that rebuild a new path (relink); the rest ignore it.
 pub fn subtree_bounds(base: &str) -> (char, String, String) {
-    let sep = if base.contains('\\') { '\\' } else { '/' };
-    let prefix = format!("{base}{sep}");
-    let upper = format!("{base}{}", (sep as u8 + 1) as char);
+    let sep = if base.contains('\\') { '\\' } else if base.contains('/') { '/' } else { std::path::MAIN_SEPARATOR };
+    // Canonical drive/share roots may already end with the separator.
+    let stem = base.strip_suffix(sep).unwrap_or(base);
+    let prefix = format!("{stem}{sep}");
+    let upper = format!("{stem}{}", (sep as u8 + 1) as char);
     (sep, prefix, upper)
 }
 
@@ -51,6 +53,24 @@ mod tests {
         assert_eq!(upper, "/home/u/b0"); // 0x2F + 1 = 0x30 = '0'
         assert!(in_range("/home/u/b/x", &prefix, &upper));
         assert!(!in_range("/home/u/bb/y", &prefix, &upper));
+    }
+
+    #[test]
+    fn separatorless_base_uses_platform_separator() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let (_, prefix, upper) = subtree_bounds("root");
+        assert!(in_range(&format!("root{sep}old.txt"), &prefix, &upper));
+        assert!(!in_range(&format!("root2{sep}old.txt"), &prefix, &upper));
+    }
+
+    #[test]
+    fn trailing_separator_root_does_not_duplicate_separator() {
+        for (root, child, outside) in [("C:\\", "C:\\old.txt", "D:\\old.txt"), ("/", "/old.txt", "relative.txt")] {
+            let (_, prefix, upper) = subtree_bounds(root);
+            assert_eq!(prefix, root);
+            assert!(in_range(child, &prefix, &upper));
+            assert!(!in_range(outside, &prefix, &upper));
+        }
     }
 
     #[test]
