@@ -108,15 +108,16 @@ export const DndMixin = {
       if (copy) await copyEntries(sources, destDir, overwrite);
       else await moveEntries(sources, destDir, overwrite);
 
+      this.bus.emit('shortcut:hint', copy ? t('panel.copied', { n: sources.length }) : t('panel.moved', { n: sources.length }));
+    } catch (err) {
+      this.bus.emit('shortcut:hint', { text: t('common.error', { msg: err?.message ?? String(err) }), type: 'error' });
+    } finally {
       const affected = new Set([destDir]);
       sources.forEach((p) => {
         const parent = parentPath(p);
         if (parent) affected.add(parent);
       });
       this.bus.emit('fs:changed', { dirs: [...affected] });
-      this.bus.emit('shortcut:hint', copy ? t('panel.copied', { n: sources.length }) : t('panel.moved', { n: sources.length }));
-    } catch (err) {
-      this.bus.emit('shortcut:hint', { text: t('common.error', { msg: err.message }), type: 'error' });
     }
   },
 };

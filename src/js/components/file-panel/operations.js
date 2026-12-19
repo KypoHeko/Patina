@@ -19,9 +19,11 @@ export const OperationsMixin = {
         try {
           await deleteEntries(paths);
           this.bus.emit('shortcut:hint', t('common.trashed', { n: paths.length }));
-          this.bus.emit('fs:changed', { dirs: [dir] });
         } catch (err) {
-          this.bus.emit('shortcut:hint', { text: t('panel.deleteError', { msg: err.message }), type: 'error' });
+          this.bus.emit('shortcut:hint', { text: t('panel.deleteError', { msg: err?.message ?? String(err) }), type: 'error' });
+        } finally {
+          // Shell operations can fail after changing part of the selection.
+          this.bus.emit('fs:changed', { dirs: [dir] });
         }
       },
     });
