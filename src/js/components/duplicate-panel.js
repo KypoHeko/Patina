@@ -1,8 +1,7 @@
 import { Component } from '../core/component.js';
 import { escapeHtml } from '../core/dom.js';
-import { findDuplicates } from '../api/duplicates.js';
+import { findDuplicates, removeDuplicates } from '../api/duplicates.js';
 import { onEvent } from '../api/events.js';
-import { deleteEntries } from '../api/fs.js';
 import { formatSize } from '../lib/format.js';
 import { parentPath, folderName } from '../lib/paths.js';
 import { getPane } from '../state/panes.js';
@@ -13,6 +12,8 @@ import { t } from '../lib/i18n.js';
 export class DuplicatePanel extends Component {
   init() {
     this._open = false;
+    this._removing = false;
+    this._scanId = 0;
     this._loading = false;
     this._groups = [];
     this._dir = '';
@@ -31,6 +32,7 @@ export class DuplicatePanel extends Component {
   }
 
   open() {
+    if (this._removing) return;
     const state = this.store.getState();
     this._dir = getPane(state, getActiveSide(state)).path;
     this._open = true;
@@ -44,9 +46,13 @@ export class DuplicatePanel extends Component {
   }
 
   async scan() {
+    const scanId = ++this._scanId;
     try {
-      this._groups = (await findDuplicates(this._dir)) || [];
+      const groups = (await findDuplicates(this._dir)) || [];
+      if (scanId !== this._scanId) return;
+      this._groups = groups;
     } catch (err) {
+      if (scanId !== this._scanId) return;
       this.bus.emit('shortcut:hint', { text: t('dup.scanError', { msg: err.message }), type: 'error' });
       this._groups = [];
     }
@@ -71,15 +77,19 @@ export class DuplicatePanel extends Component {
   close() {
     if (!this._open) return;
     this._open = false;
+    ++this._scanId;
     document.getElementById('duplicates-btn')?.classList.remove('is-on');
     if (this.mainEl) this.mainEl.classList.remove('has-dup');
     this.mount.innerHTML = '';
   }
 
-  async removePaths(paths) {
-    if (!paths.length) return;
+  async removePaths(paths, group = this._groups.find((g) => paths.every((p) => g.paths.includes(p)))) {
+    if (!this._open || this._removing || !paths.length || !group || !this._groups.includes(group)) return;
+    const keeper = group.paths.find((p) => !paths.includes(p));
+    if (!keeper) return;
+    this._removing = true;
     try {
-      await deleteEntries(paths);
+      await removeDuplicates(keeper, paths, group.size, group.hash);
       const dirs = [...new Set(paths.map((p) => parentPath(p)).filter(Boolean))];
       this.bus.emit('fs:changed', { dirs });
       this.bus.emit('shortcut:hint', t('common.trashed', { n: paths.length }));
@@ -90,11 +100,25 @@ export class DuplicatePanel extends Component {
       this.render();
     } catch (err) {
       this.bus.emit('shortcut:hint', { text: t('panel.deleteError', { msg: err.message }), type: 'error' });
+      // A batch may have stopped after moving some entries. Refresh rather
+      // than presenting stale candidates or assuming all entries survived.
+      const dirs = [...new Set(paths.map((p) => parentPath(p)).filter(Boolean))];
+      this.bus.emit('fs:changed', { dirs });
+      if (this._open) {
+        this._groups = [];
+        this._loading = true;
+        this.render();
+        await this.scan();
+      }
+    } finally {
+      this._removing = false;
     }
   }
 
   onClick(e) {
     if (e.target.closest('[data-close]')) return this.close();
+
+    if (this._removing || this._loading) return;
 
     const keep = e.target.closest('[data-keepfirst]');
     if (keep) {
@@ -111,13 +135,15 @@ export class DuplicatePanel extends Component {
         message: t('dup.confirm.keepMsg', { n: paths.length }),
         confirmLabel: t('panel.deleteConfirm'),
         danger: true,
-        onConfirm: () => this.removePaths(paths),
+        onConfirm: () => this.removePaths(paths, g),
       });
       return;
     }
     const del = e.target.closest('[data-del]');
     if (del) {
       const path = del.dataset.del;
+      const group = this._groups.find((g) => g.paths.includes(path));
+      if (!group) return;
       // Single-file deletion in a duplicate group. Still destructive (the file
       // goes to the Recycle Bin), still worth a confirm — but lighter wording.
       this.bus.emit('confirm:open', {
@@ -125,7 +151,7 @@ export class DuplicatePanel extends Component {
         message: t('dup.confirm.delMsg', { name: folderName(path) || path }),
         confirmLabel: t('panel.deleteConfirm'),
         danger: true,
-        onConfirm: () => this.removePaths([path]),
+        onConfirm: () => this.removePaths([path], group),
       });
     }
   }

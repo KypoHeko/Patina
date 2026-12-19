@@ -3,11 +3,9 @@ import { DuplicatePanel } from '../components/duplicate-panel.js';
 import { createStore } from '../core/store.js';
 import { createEventBus } from '../core/event-bus.js';
 import { initialTabsState } from '../state/tabs.js';
-import { deleteEntries } from '../api/fs.js';
-import { findDuplicates } from '../api/duplicates.js';
+import { findDuplicates, removeDuplicates } from '../api/duplicates.js';
 
-vi.mock('../api/duplicates.js', () => ({ findDuplicates: vi.fn() }));
-vi.mock('../api/fs.js', () => ({ deleteEntries: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../api/duplicates.js', () => ({ findDuplicates: vi.fn(), removeDuplicates: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('../api/events.js', () => ({ onEvent: vi.fn().mockResolvedValue(() => {}) }));
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -27,13 +25,15 @@ function setup() {
 function groups(n) {
   return Array.from({ length: n }, (_, i) => ({
     size: 1000 + i,
+    hash: `hash-${i}`,
     paths: [`/g${i}/a.bin`, `/g${i}/b.bin`, `/g${i}/c.bin`],
   }));
 }
 
 describe('DuplicatePanel — scroll position survives Keep/Delete', () => {
   beforeEach(() => {
-    deleteEntries.mockClear();
+    removeDuplicates.mockReset();
+    removeDuplicates.mockResolvedValue(undefined);
     findDuplicates.mockReset();
   });
 
@@ -51,7 +51,7 @@ describe('DuplicatePanel — scroll position survives Keep/Delete', () => {
 
     const bodyAfter = mount.querySelector('.dup__body');
     expect(bodyAfter.scrollTop).toBe(500);
-    expect(deleteEntries).toHaveBeenCalledWith(['/g10/b.bin']);
+    expect(removeDuplicates).toHaveBeenCalledWith('/g10/a.bin', ['/g10/b.bin'], 1010, 'hash-10');
     // the affected group lost exactly one file (3 → 2)
     expect(panel._groups.find((g) => g.paths[0] === '/g10/a.bin').paths).toEqual([
       '/g10/a.bin',
@@ -73,5 +73,27 @@ describe('DuplicatePanel — scroll position survives Keep/Delete', () => {
 
     expect(mount.querySelector('.dup__body').scrollTop).toBe(320);
     expect(panel._groups).toHaveLength(39);
+  });
+
+  it('rescans after a rejected or partial removal', async () => {
+    const { panel } = setup();
+    findDuplicates.mockResolvedValueOnce(groups(1)).mockResolvedValueOnce([]);
+    removeDuplicates.mockRejectedValueOnce(new Error('changed'));
+    panel.open();
+    await tick();
+    await panel.removePaths(['/g0/b.bin']);
+    expect(findDuplicates).toHaveBeenCalledTimes(2);
+    expect(panel._groups).toEqual([]);
+  });
+
+  it('does not remove an entire group or a stale selection', async () => {
+    const { panel } = setup();
+    findDuplicates.mockResolvedValue(groups(1));
+    panel.open();
+    await tick();
+    const group = panel._groups[0];
+    await panel.removePaths(group.paths, group);
+    await panel.removePaths(['/g0/b.bin'], { ...group });
+    expect(removeDuplicates).not.toHaveBeenCalled();
   });
 });
