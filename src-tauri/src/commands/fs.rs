@@ -91,6 +91,18 @@ pub async fn register_file_identity(app: AppHandle, path: String) -> Result<crat
     .map_err(|e| Error::Operation(format!("identity registration interrupted: {e}")))?
 }
 
+/// Read-only inventory; no ownership assignment is performed.
+#[tauri::command]
+pub async fn metadata_identity_inventory(app: AppHandle) -> Result<crate::index::metadata_identity::MetadataInventory> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let conn = state.db()?;
+        crate::index::metadata_identity::inventory(&conn)
+    })
+    .await
+    .map_err(|e| Error::Operation(format!("metadata inventory interrupted: {e}")))?
+}
+
 #[tauri::command]
 pub async fn list_dir(path: String) -> Result<Vec<FileEntry>> {
     // Directory listing is blocking I/O. Offload to spawn_blocking so we do not

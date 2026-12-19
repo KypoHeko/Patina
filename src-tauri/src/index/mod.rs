@@ -8,6 +8,7 @@ pub mod edges;
 pub mod file_index;
 pub mod files;
 pub mod identity_registry;
+pub mod metadata_identity;
 pub mod path_bounds;
 pub mod path_key;
 pub mod quick_access;
