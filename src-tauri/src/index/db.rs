@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema/0011_version_strategy.sql"),
     include_str!("schema/0012_version_chunks.sql"),
     include_str!("schema/0013_dict_zstd_count.sql"),
+    include_str!("schema/0014_file_identity.sql"),
 ];
 
 pub fn open(app: &AppHandle) -> Result<Connection> {
@@ -69,4 +70,26 @@ fn run_migrations(conn: &Connection) -> Result<()> {
         version = next_version;
     }
     Ok(())
+}
+#[cfg(test)]
+mod identity_migration_tests {
+    use super::*;
+
+    #[test]
+    fn migration_14_preserves_legacy_tags_and_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for (i, sql) in MIGRATIONS[..13].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        conn.execute("INSERT INTO file_tags(path, tag_id) VALUES ('legacy', 'test')", []).unwrap();
+        run_migrations(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 14);
+        let tag: String = conn.query_row("SELECT tag_id FROM file_tags WHERE path = 'legacy'", [], |r| r.get(0)).unwrap();
+        assert_eq!(tag, "test");
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_identities", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
 }

@@ -78,6 +78,19 @@ pub async fn observe_file_identity(path: String) -> Result<crate::platform::iden
     .map_err(|e| Error::Operation(format!("identity observation interrupted: {e}")))?
 }
 
+/// Explicit opt-in observation. Does not attach tags, versions or edges.
+#[tauri::command]
+pub async fn register_file_identity(app: AppHandle, path: String) -> Result<crate::index::identity_registry::RegistryObservation> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut conn = state.db()?;
+        let native = crate::platform::identity::observe(Path::new(&path))?;
+        crate::index::identity_registry::record(&mut conn, &path, &native)
+    })
+    .await
+    .map_err(|e| Error::Operation(format!("identity registration interrupted: {e}")))?
+}
+
 #[tauri::command]
 pub async fn list_dir(path: String) -> Result<Vec<FileEntry>> {
     // Directory listing is blocking I/O. Offload to spawn_blocking so we do not
