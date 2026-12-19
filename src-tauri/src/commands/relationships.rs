@@ -98,7 +98,7 @@ pub async fn file_graph(app: AppHandle, seeds: Vec<String>, hops: usize) -> Resu
             display.entry(e.dst.clone()).or_insert_with(|| e.dst.clone());
         }
 
-        let nodes: Vec<GraphNode> = display
+        let mut nodes: Vec<GraphNode> = display
             .iter()
             .map(|(canon, disp)| {
                 // metadata by the canonical key (as file_index stores it),
@@ -110,7 +110,7 @@ pub async fn file_graph(app: AppHandle, seeds: Vec<String>, hops: usize) -> Resu
 
         // Translate edges from canonical keys to displayed paths, otherwise on
         // the front end they will not "attach" to nodes (nodes are now under seed paths).
-        let edges: Vec<Edge> = edges
+        let mut edges: Vec<Edge> = edges
             .into_iter()
             .map(|e| Edge {
                 src: display.get(&e.src).cloned().unwrap_or(e.src),
@@ -119,6 +119,28 @@ pub async fn file_graph(app: AppHandle, seeds: Vec<String>, hops: usize) -> Resu
             })
             .collect();
 
+        // The current graph requests direct neighbors. Keep identity edges
+        // exact, and never attach them to a differently spelled legacy node.
+        let projected = crate::index::identity_edges::projected_neighbors(
+            &conn, &seeds, crate::index::identity_tags::live_owner,
+        )?;
+        let mut exact: std::collections::HashSet<String> = nodes.iter().map(|n| n.path.clone()).collect();
+        for edge in projected {
+            if [&edge.src, &edge.dst].iter().any(|p| {
+                display.get(&normalize(p)).is_some_and(|existing| existing != *p)
+            }) || normalize(&edge.src) == normalize(&edge.dst) { continue; }
+            for path in [&edge.src, &edge.dst] {
+                if exact.insert(path.clone()) {
+                    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                    let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+                    nodes.push(GraphNode {path:path.clone(),name,is_dir});
+                    display.insert(normalize(path),path.clone());
+                }
+            }
+            if !edges.iter().any(|e| e.kind==edge.kind && ((e.src==edge.src && e.dst==edge.dst)||(e.src==edge.dst && e.dst==edge.src))) {
+                edges.push(edge);
+            }
+        }
         Ok(GraphData { nodes, edges })
     })
     .await

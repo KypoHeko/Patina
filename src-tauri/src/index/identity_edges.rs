@@ -27,6 +27,30 @@ pub fn list(conn: &Connection, path: &str, native: &NativeFileIdentity, expected
     Ok(rows.into_iter().map(|id| id.to_string()).collect())
 }
 
+/// Project only live exact-path endpoints. The legacy graph has case-folded
+/// keys, so a caller must not merge conflicting spellings into one node.
+pub(crate) fn projected_neighbors<F>(conn: &Connection, seeds: &[String], mut observe: F) -> Result<Vec<crate::index::edges::Edge>>
+where F: FnMut(&Connection, &str) -> Result<Option<i64>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT l.path,l.identity_id FROM identity_edges e JOIN file_locations l
+         ON l.identity_id=CASE WHEN e.a=?1 THEN e.b ELSE e.a END
+         WHERE e.a=?1 OR e.b=?1 ORDER BY l.path")?;
+    for seed in seeds {
+        let Some(id) = observe(conn,seed)? else { continue; };
+        let peers = stmt.query_map([id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (path,peer) in peers {
+            if path == *seed || observe(conn,&path)? != Some(peer) { continue; }
+            let pair = if seed < &path { (seed.clone(),path) } else { (path,seed.clone()) };
+            if seen.insert(pair.clone()) {
+                out.push(crate::index::edges::Edge { src:pair.0,dst:pair.1,kind:"manual".into() });
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod identity_edge_tests {
     use super::*;
@@ -49,6 +73,16 @@ mod identity_edge_tests {
         let c = record(&mut conn,"a",&nc).unwrap().identity_id.unwrap().parse::<i64>().unwrap();
         assert!(list(&conn,"a",&nc,c).unwrap().is_empty());
         assert_eq!(list(&conn,"renamed",&na,a).unwrap(),vec![b.to_string()]);
+        let projected = projected_neighbors(&conn, &["renamed".into(),"b".into(),"a".into()], |db,path| {
+            let native = match path { "renamed" => &na, "b" => &nb, _ => &nc };
+            crate::index::identity_tags::verified_location(db,path,native)
+        }).unwrap();
+        assert_eq!(projected.len(),1);
+        assert_eq!((&projected[0].src[..],&projected[0].dst[..]),("b","renamed"));
+        let stale = projected_neighbors(&conn,&["renamed".into()], |db,path| {
+            crate::index::identity_tags::verified_location(db,path,if path=="renamed" { &na } else { &nc })
+        }).unwrap();
+        assert!(stale.is_empty());
         set(&mut conn,("renamed",&na,a),("b",&nb,b),false).unwrap();
         assert!(list(&conn,"b",&nb,b).unwrap().is_empty());
     }
