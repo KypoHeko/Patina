@@ -249,46 +249,39 @@ fn maybe_train_dict_with_dir(
     Ok(())
 }
 
-/// Atomically replace the contents of `dest` with `data`.
-///
-/// Writes to a sibling temp file (so the rename stays on the same volume —
-/// atomic and never crosses a mount point), then renames over the target.
-/// On Windows `std::fs::rename` over an existing file fails, so we fall back
-/// to the canonical "remove then rename" sequence. The window between remove
-/// and rename is on the order of a syscall — for a version manager this is
-/// acceptable, and a crash here leaves the user with the safety snapshot
-/// taken at the start of `do_restore` (so the data is recoverable from the
-/// version history).
-///
-/// This is the fix for H7: previously `std::fs::copy` / `std::fs::write` ran
-/// straight over the live file. A power loss, disk-full, or panic mid-write
-/// would leave the user's file truncated/corrupted with no automatic recovery
-/// path — the safety snapshot was already taken, so there was nothing to roll
-/// back to.
-fn atomic_write(dest: &Path, data: &[u8]) -> std::result::Result<(), Error> {
+/// Publish verified restore data without deleting the live file first.
+/// The unique temporary file stays on the destination volume and is cleaned
+/// up on ordinary errors. A process crash may leave a temporary file behind.
+fn atomic_write(dest: &Path, data: &[u8], replace_existing: bool) -> Result<()> {
+    use std::io::Write;
+
     let parent = dest
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| Error::Operation(format!("restore target has no parent: {}", dest.display())))?;
-    // temp file in the same directory → rename is intra-volume and atomic
-    let tmp = parent.join(format!(
-        ".patina-restore-tmp-{}",
-        std::process::id(),
-    ));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".patina-restore-")
+        .tempfile_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+
+    // Never unlink the destination as a fallback. If it was absent when the
+    // restore began, do not overwrite a file that appeared in the meantime.
+    let published = if replace_existing {
+        tmp.persist(dest)
+    } else {
+        tmp.persist_noclobber(dest)
+    };
+    published.map_err(|e| Error::Io(e.error))?;
+    Ok(())
+}
+
+fn verify_restore_data(data: &[u8], expected_size: i64, expected_hash: &str) -> Result<()> {
+    if u64::try_from(expected_size).ok() != Some(data.len() as u64)
+        || blake3::hash(data).to_hex().as_str() != expected_hash
     {
-        let mut f = std::fs::File::create(&tmp).map_err(Error::Io)?;
-        use std::io::Write;
-        f.write_all(data).map_err(Error::Io)?;
-        f.sync_all().map_err(Error::Io)?;
+        return Err(Error::Operation("version content failed integrity verification".into()));
     }
-    // Try the atomic rename first; on Windows this fails if `dest` exists,
-    // so we remove `dest` and rename. Either path leaves a fully written file
-    // at `dest` (or the original untouched, if anything failed before rename).
-    if std::fs::rename(&tmp, dest).is_ok() {
-        return Ok(());
-    }
-    // Windows path (also tolerates a stale `dest` on Unix):
-    let _ = std::fs::remove_file(dest);
-    std::fs::rename(&tmp, dest).map_err(Error::Io)?;
     Ok(())
 }
 
@@ -305,31 +298,26 @@ fn do_restore(
             .ok_or_else(|| Error::Operation("version not found".into()))?
     };
 
-    // C3: a safety snapshot of the current state — otherwise restore overwrites
-    // unsaved changes. The snapshot error must not be swallowed:
-    //   Ok            — snapshotted (or not needed, file unchanged) → continue;
-    //   file missing  — nothing to lose, restore recreates it → continue;
-    //   any other     — the current state is NOT saved → abort the restore.
-    match do_snapshot(db, versions_dir, &v.path) {
-        Ok(()) => {}
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+    // Distinguish an absent target from a failed snapshot of an existing file.
+    // Reject non-regular targets (including symlinks) rather than replacing them.
+    let dest = Path::new(&v.path);
+    let replace_existing = match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => return Err(Error::Operation("restore target is not a regular file".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(Error::Io(e)),
+    };
 
-    match v.strategy.as_str() {
+    let data = match v.strategy.as_str() {
         "full" => {
             let blob = versions_dir.join(&v.hash);
-            // Stream the blob through a buffer to keep peak memory bounded for
-            // large "full" versions, then write atomically (H7).
-            let data = std::fs::read(&blob).map_err(Error::Io)?;
-            atomic_write(Path::new(&v.path), &data)?;
+            std::fs::read(&blob)?
         }
         "zstd" => {
             let blob = versions_dir.join(format!("{}.zst", &v.hash));
             let compressed = std::fs::read(&blob).map_err(Error::Io)?;
             let dicts_dir = version_compress::dicts_dir(versions_dir);
-            let data = version_compress::decompress(&compressed, &dicts_dir, v.dict_id)?;
-            atomic_write(Path::new(&v.path), &data)?;
+            version_compress::decompress(&compressed, &dicts_dir, v.dict_id)?
         }
         "chunked" => {
             let chunks_dir = versions_dir.join("chunks");
@@ -338,14 +326,71 @@ fn do_restore(
                 versions::get_chunks(&conn, id)?
             };
             let hashes: Vec<String> = chunk_list.iter().map(|(h, _)| h.clone()).collect();
-            let data = chunker::reassemble(&chunks_dir, &hashes)?;
-            atomic_write(Path::new(&v.path), &data)?;
+            chunker::reassemble(&chunks_dir, &hashes)?
         }
         _ => {
             return Err(Error::Operation(format!("unknown strategy: {}", v.strategy)));
         }
+    };
+    // Reject corrupt data before taking a safety snapshot or touching the target.
+    verify_restore_data(&data, v.size, &v.hash)?;
+    if replace_existing {
+        do_snapshot(db, versions_dir, &v.path)?;
     }
-    Ok(())
+    atomic_write(dest, &data, replace_existing)
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn replaces_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file.txt");
+        std::fs::write(&dest, b"old").unwrap();
+        atomic_write(&dest, b"new", true).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn restores_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file.txt");
+        atomic_write(&dest, b"new", false).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+    }
+
+    #[test]
+    fn does_not_overwrite_unexpected_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("file.txt");
+        std::fs::write(&dest, b"unexpected").unwrap();
+        assert!(atomic_write(&dest, b"new", false).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"unexpected");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_publication_keeps_destination_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("target");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), b"keep").unwrap();
+        assert!(atomic_write(&dest, b"new", true).is_err());
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_wrong_size_or_hash() {
+        let hash = blake3::hash(b"good").to_hex().to_string();
+        assert!(verify_restore_data(b"good", 4, &hash).is_ok());
+        assert!(verify_restore_data(b"good", 5, &hash).is_err());
+        assert!(verify_restore_data(b"evil", 4, &hash).is_err());
+        assert!(verify_restore_data(b"good", -1, &hash).is_err());
+    }
 }
 
 #[tauri::command]
