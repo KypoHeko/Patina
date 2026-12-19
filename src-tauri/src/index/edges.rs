@@ -149,6 +149,7 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     let old = normalize(old);
     let new = normalize(new);
     let (old, new) = (old.as_str(), new.as_str());
+    if old == new { return Ok(()); }
 
     let (_, prefix, upper) = subtree_bounds(old);
     let affected: Vec<(String, String, String)> = {
@@ -165,7 +166,7 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
         return Ok(());
     }
 
-    conn.execute_batch("BEGIN")?;
+    conn.execute_batch("SAVEPOINT relink_edges")?;
     let res: Result<()> = (|| {
         for (src, dst, kind) in &affected {
             conn.execute(
@@ -194,11 +195,11 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     })();
     match res {
         Ok(()) => {
-            conn.execute_batch("COMMIT")?;
+            conn.execute_batch("RELEASE relink_edges")?;
             Ok(())
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
+            conn.execute_batch("ROLLBACK TO relink_edges; RELEASE relink_edges")?;
             Err(e)
         }
     }

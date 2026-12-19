@@ -85,7 +85,8 @@ export const OperationsMixin = {
           this.bus.emit('fs:changed', { dirs: [this._lastPane.path] });
           return;
         } catch (err) {
-          this.bus.emit('shortcut:hint', { text: t('panel.renameError', { msg: err.message }), type: 'error' });
+          this.bus.emit('shortcut:hint', { text: t('panel.renameError', { msg: err?.message ?? String(err) }), type: 'error' });
+          this._pendingReload = true;
         }
       }
       nameEl.textContent = entry.name;

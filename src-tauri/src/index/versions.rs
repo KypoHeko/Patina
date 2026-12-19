@@ -296,6 +296,7 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     let old = normalize(old);
     let new = normalize(new);
     let (old, new) = (old.as_str(), new.as_str());
+    if old == new { return Ok(()); }
 
     let (_, prefix, upper) = subtree_bounds(old);
     let affected: Vec<(i64, String)> = {
@@ -308,7 +309,7 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
         return Ok(());
     }
 
-    conn.execute_batch("BEGIN")?;
+    conn.execute_batch("SAVEPOINT relink_versions")?;
     let res: Result<()> = (|| {
         let mut stmt = conn.prepare("UPDATE versions SET path = ?1 WHERE id = ?2")?;
         for (id, path) in &affected {
@@ -320,11 +321,11 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     })();
     match res {
         Ok(()) => {
-            conn.execute_batch("COMMIT")?;
+            conn.execute_batch("RELEASE relink_versions")?;
             Ok(())
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
+            conn.execute_batch("ROLLBACK TO relink_versions; RELEASE relink_versions")?;
             Err(e)
         }
     }
