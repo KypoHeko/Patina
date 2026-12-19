@@ -5,6 +5,8 @@ import { createEventBus } from '../core/event-bus.js';
 import { initialTabsState } from '../state/tabs.js';
 import { updatePane, recordHistory } from '../state/panes.js';
 import { pathKey } from '../lib/paths.js';
+import { startIndex } from '../api/indexing.js';
+import { searchFiles } from '../api/fs.js';
 
 // Mock all API calls
 vi.mock('../api/fs.js', () => ({
@@ -351,5 +353,51 @@ describe('CommandPalette — dotsHtml', () => {
 
   it('path without tags → empty string', () => {
     expect(palette.dotsHtml('/c')).toBe('');
+  });
+});
+
+
+describe('Release 02 — indexed search coordination', () => {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it('shares an in-flight build and searches only the latest query after success', async () => {
+    const { palette } = makePalette();
+    palette.open();
+    palette._scope = 'tree';
+    let finish;
+    startIndex.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const builds = startIndex.mock.calls.length;
+    const searches = searchFiles.mock.calls.length;
+    palette._query = 'main';
+    palette.runTreeQuery();
+    palette._query = 'mod';
+    palette.runTreeQuery();
+    await tick();
+    expect(startIndex.mock.calls.length).toBe(builds + 1);
+    expect(searchFiles.mock.calls.length).toBe(searches);
+    finish();
+    await tick();
+    expect(searchFiles.mock.calls.length).toBe(searches + 1);
+    expect(searchFiles).toHaveBeenLastCalledWith('/home', 'mod', 50000);
+    palette.close();
+  });
+
+  it('does not cache a late regex response after switching scope', async () => {
+    const { palette } = makePalette();
+    palette.open();
+    palette._scope = 'tree';
+    palette._regex = true;
+    palette._query = 'rs$';
+    palette._indexedRoots.add(palette._root);
+    let finish;
+    searchFiles.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    palette.runTreeQuery();
+    await tick();
+    palette.setScope('folder');
+    finish([{ name: 'old.rs', path: '/home/old.rs', kind: 'file' }]);
+    await tick();
+    expect(palette._treeBase).toBeNull();
+    expect(palette._entries).toBe(palette._folderEntries);
+    palette.close();
   });
 });

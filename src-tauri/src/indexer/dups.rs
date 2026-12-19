@@ -27,7 +27,7 @@ where
     F: Fn(usize, usize),
 {
     let mut by_size: HashMap<u64, Vec<scanner::ScanFile>> = HashMap::new();
-    for f in scanner::walk(dir, SCAN_CAP) {
+    for f in scanner::walk(dir, SCAN_CAP)? {
         if f.size > 0 {
             by_size.entry(f.size).or_default().push(f);
         }
@@ -47,9 +47,8 @@ where
     on_progress(0, total);
     let mut by_hash: HashMap<(u64, String), Vec<String>> = HashMap::new();
     for (i, f) in candidates.into_iter().enumerate() {
-        if let Ok(hash) = checked_hash(&f.path, f.size) {
-            by_hash.entry((f.size, hash)).or_default().push(f.path);
-        }
+        let hash = checked_hash(&f.path, f.size)?;
+        by_hash.entry((f.size, hash)).or_default().push(f.path);
         let done = i + 1;
         if done.is_multiple_of(8) || done == total {
             on_progress(done, total);

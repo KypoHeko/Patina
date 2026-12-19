@@ -20,6 +20,8 @@ use crate::error::{Error, Result};
 pub struct IndexState {
     pub root: Option<String>,
     pub content_active: bool,
+    pub watch_generation: u64,
+    pub dirty: bool,
 }
 
 pub struct AppState {
@@ -65,6 +67,16 @@ impl AppState {
     /// will not need to be touched.
     pub fn db_read(&self) -> Result<MutexGuard<'_, Connection>> {
         self.db()
+    }
+
+    /// Do not silently search a known stale active index.
+    pub fn require_current_index(&self, root: &str, content: bool) -> Result<()> {
+        let info = self.index_info()?;
+        if info.root.as_deref().is_some_and(|active| crate::index::path_key::normalize(active) == crate::index::path_key::normalize(root))
+            && (info.dirty || (content && !info.content_active)) {
+            return Err(Error::Operation("index is not current; full rescan required".into()));
+        }
+        Ok(())
     }
 
     pub fn watcher(&self) -> Result<MutexGuard<'_, Option<RecommendedWatcher>>> {
@@ -114,4 +126,22 @@ fn release01_storage_lock_is_exclusive_and_reusable() {
     assert!(lock_storage(dir.path()).is_err());
     drop(first);
     assert!(lock_storage(dir.path()).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn release02_dirty_active_index_refuses_search() {
+    let conn = Connection::open_in_memory().unwrap();
+    let state = AppState::new(conn, PathBuf::new(), PathBuf::new());
+    {
+        let mut info = state.index_info().unwrap();
+        info.root = Some("root".into());
+        info.dirty = true;
+    }
+    assert!(state.require_current_index("root", false).is_err());
+    state.index_info().unwrap().dirty = false;
+    assert!(state.require_current_index("root", false).is_ok());
+    assert!(state.require_current_index("root", true).is_err());
+    state.index_info().unwrap().content_active = true;
+    assert!(state.require_current_index("root", true).is_ok());
 }

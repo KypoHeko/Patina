@@ -335,7 +335,7 @@ fn normalize(p: &Path) -> PathBuf {
 /// updates where no set is available).
 fn path_exists(normalized: &Path, known: Option<&HashSet<String>>) -> bool {
     if let Some(set) = known {
-        set.contains(normalized.to_string_lossy().as_ref())
+        set.contains(&crate::index::path_key::normalize(&normalized.to_string_lossy()))
     } else {
         std::fs::metadata(normalized).is_ok()
     }

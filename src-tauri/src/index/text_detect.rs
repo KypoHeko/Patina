@@ -18,13 +18,11 @@ pub const TEXT_EXTS: &[&str] = &[
 /// Maximum file size eligible for content indexing (1 MB).
 pub const MAX_FILE: u64 = 1_048_576;
 
-/// Best-effort read of up to `cap` bytes from the head of a file.
-pub fn read_head(path: &Path, cap: usize) -> Vec<u8> {
+/// Fallible read of up to `cap` bytes from the head of a file.
+pub fn read_head(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.take(cap as u64).read_to_end(&mut buf);
-    }
-    buf
+    std::fs::File::open(path)?.take(cap as u64).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Heuristic: a head sample with no NUL byte and few stray control characters
@@ -43,18 +41,18 @@ pub fn sample_looks_textual(sample: &[u8]) -> bool {
 
 /// Returns `true` when the file looks like text: known extension, or
 /// small enough and the head sniff says so.
-pub fn is_text(path: &Path, len: u64) -> bool {
+pub fn is_text(path: &Path, len: u64) -> std::io::Result<bool> {
     if len == 0 || len > MAX_FILE {
-        return false;
+        return Ok(false);
     }
     if let Some(ext) = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         && TEXT_EXTS.contains(&ext.as_str())
     {
-        return true;
+        return Ok(true);
     }
-    sample_looks_textual(&read_head(path, 8192))
+    Ok(sample_looks_textual(&read_head(path, 8192)?))
 }
 
 /// Folders we do NOT index or scan: VCS, build artifacts, caches.
@@ -76,4 +74,11 @@ pub fn is_ignored_dir(e: &walkdir::DirEntry) -> bool {
 pub fn is_ignored_path(p: &Path) -> bool {
     p.components()
         .any(|c| is_ignored_name(c.as_os_str().to_str().unwrap_or("")))
+}
+
+#[cfg(test)]
+#[test]
+fn release02_sniff_failure_is_not_classified_as_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(is_text(&dir.path().join("missing.unknown_ext"), 4).is_err());
 }

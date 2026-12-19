@@ -96,7 +96,7 @@ pub fn search(conn: &Connection, root: &str, query: &str, limit: usize) -> Resul
     if q.is_empty() {
         let mut stmt = conn.prepare(
             "SELECT path, name, is_dir, size, mtime, ext FROM file_index
-             WHERE path >= ?1 AND path < ?2 LIMIT ?3",
+             WHERE path >= ?1 AND path < ?2 ORDER BY path LIMIT ?3",
         )?;
         let rows = stmt.query_map((&prefix, &upper, limit as i64), row_to_entry)?;
         for r in rows {
@@ -106,7 +106,7 @@ pub fn search(conn: &Connection, root: &str, query: &str, limit: usize) -> Resul
         let like = format!("%{}%", escape_like(&q.to_lowercase()));
         let mut stmt = conn.prepare(
             "SELECT path, name, is_dir, size, mtime, ext FROM file_index
-             WHERE path >= ?1 AND path < ?2 AND name_lower LIKE ?3 ESCAPE '\\' LIMIT ?4",
+             WHERE path >= ?1 AND path < ?2 AND name_lower LIKE ?3 ESCAPE '\\' ORDER BY path LIMIT ?4",
         )?;
         let rows = stmt.query_map((&prefix, &upper, &like, limit as i64), row_to_entry)?;
         for r in rows {
@@ -114,6 +114,12 @@ pub fn search(conn: &Connection, root: &str, query: &str, limit: usize) -> Resul
         }
     }
     Ok(out)
+}
+
+pub fn count_subtree(conn: &Connection, root: &str) -> Result<usize> {
+    let (_, prefix, upper) = subtree_bounds(&normalize(root));
+    let count: i64 = conn.query_row("SELECT count(*) FROM file_index WHERE path >= ?1 AND path < ?2", (&prefix, &upper), |r| r.get(0))?;
+    Ok(count as usize)
 }
 
 /// Update a single index row in place (incremental maintenance).
@@ -197,6 +203,21 @@ mod tests {
         let hits = search(&c, "C:\\p", "50%", 10).unwrap();
         let names: Vec<String> = hits.iter().map(|e| e.name.clone()).collect();
         assert_eq!(names, vec!["50%off.txt".to_string()]);
+    }
+
+    #[test]
+    fn release02_tree_base_reaches_beyond_old_limit() {
+        let mut c = mem();
+        let tx = c.transaction().unwrap();
+        for i in 0..20_001 {
+            let name = format!("file-{i:05}.txt");
+            ins(&tx, &format!("root/{name}"), &name);
+        }
+        tx.commit().unwrap();
+        let hits = search(&c, "root", "", 50_000).unwrap();
+        assert_eq!(hits.len(), 20_001);
+        assert_eq!(hits.last().unwrap().name, "file-20000.txt");
+        assert_eq!(count_subtree(&c, "root").unwrap(), 20_001);
     }
 
     #[test]

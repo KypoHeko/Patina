@@ -5,6 +5,7 @@ import { createEventBus } from '../core/event-bus.js';
 import { initialTabsState, getActiveSide } from '../state/tabs.js';
 import { updatePane } from '../state/panes.js';
 import { searchContent } from '../api/content.js';
+import { startIndex } from '../api/indexing.js';
 import { t } from '../lib/i18n.js';
 
 vi.mock('../api/content.js', () => ({ searchContent: vi.fn() }));
@@ -76,3 +77,18 @@ describe('CommandPalette — content search clears loading on empty results', ()
     expect(palette._treeBase).toBeNull();
     palette.close();
  });
+
+
+it('release02: does not query an index whose build failed', async () => {
+  const palette = openPalette();
+  palette._query = 'hello';
+  const searches = searchContent.mock.calls.length;
+  startIndex.mockRejectedValueOnce('injected build error');
+  palette.runContentQuery();
+  await tick();
+  expect(searchContent.mock.calls.length).toBe(searches);
+  expect(palette._loading).toBe(false);
+  expect(palette._resultsEl.textContent).toContain('injected build error');
+  expect(palette._contentReady.has(palette._root)).toBe(false);
+  palette.close();
+});

@@ -17,11 +17,8 @@ pub async fn reindex_content(app: AppHandle, root: String) -> Result<usize> {
         build_all(&app, &root, true)?;
         // Return the number of content rows as a convenience metric.
         let state = app.state::<AppState>();
-        let n = if let Ok(conn) = state.db_read() {
-            content_index::count_subtree(&conn, &root)?
-        } else {
-            0
-        };
+        let conn = state.db_read()?;
+        let n = content_index::count_subtree(&conn, &root)?;
         Ok(n)
     })
     .await
@@ -37,8 +34,9 @@ pub async fn search_content(
     limit: usize,
 ) -> Result<Vec<ContentHit>> {
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<ContentHit>> {
-        let cap = if limit == 0 { 200 } else { limit };
+        let cap = if limit == 0 { 200 } else { limit.min(1000) };
         let state = app.state::<AppState>();
+        state.require_current_index(&root, true)?;
         let result = {
             let conn = state.db_read()?;
             content_index::search(&conn, &root, &query, cap)

@@ -39,6 +39,7 @@ export class CommandPalette extends Component {
     this._scanSeq = 0;
     this._indexing = false;
     this._indexedRoots = new Set();
+    this._indexBuild = null;
     this._treeBase = null;
     this._treeTimer = null;
     this._contentIndexed = new Set();
@@ -51,6 +52,7 @@ export class CommandPalette extends Component {
     // Index freshness is now maintained by the backend (recursive watcher); on an
     // event we just re-run the current query.
     onEvent('index:ready', (root) => this.onIndexReady(root));
+    onEvent('index:content-ready', (root) => this.onIndexReady(root));
     onEvent('index:error', (report) => this.onIndexError(report));
     onEvent('index:changed', () => this.onIndexEvent());
     this.on(document, 'keydown', (e) => {
@@ -63,6 +65,13 @@ export class CommandPalette extends Component {
     this._side = getActiveSide(state);
     const pane = getPane(state, this._side);
     this._root = pane.path || '';
+    // Only one root is watched by the backend. Reopening must request a fresh scan.
+    this._indexedRoots.clear();
+    this._contentIndexed.clear();
+    this._contentReady.clear();
+    this._treeBase = null;
+    this._indexBuild = null;
+    ++this._scanSeq;
     this._folderEntries = pane.entries || [];
     this._scope = 'folder';
     this._entries = this._folderEntries;
@@ -81,6 +90,7 @@ export class CommandPalette extends Component {
   close() {
     if (!this._open) return;
     this._open = false;
+    ++this._scanSeq;
     clearTimeout(this._treeTimer);
     clearTimeout(this._contentTimer);
     clearTimeout(this._idxTimer);
@@ -95,6 +105,7 @@ export class CommandPalette extends Component {
     if (scope === this._scope) return;
     if (scope === 'tree' && !this.treeAllowed) return;
     this._scope = scope;
+    ++this._scanSeq;
     this._sel = 0;
     this._syncScopeUI();
 
@@ -115,20 +126,42 @@ export class CommandPalette extends Component {
     this.runTreeQuery();
   }
 
+  // Share an in-flight build across rapid queries. Readiness is established by
+  // the IPC result, not by an event that could be missed or belong to an old root.
+  ensureIndexBuild(root, content, force = false) {
+    const pending = this._indexBuild;
+    if (!force && pending?.root === root && (pending.content || !content)) return pending.promise;
+    const ready = content ? this._contentReady : this._indexedRoots;
+    if (!force && ready.has(root)) return Promise.resolve();
+    if (force) {
+      this._indexedRoots.delete(root);
+      this._contentIndexed.delete(root);
+      this._contentReady.delete(root);
+      this._treeBase = null;
+    }
+    const task = { root, content, promise: null };
+    this._indexBuild = task;
+    if (content) this._contentIndexed.add(root);
+    task.promise = startIndex(root, content, force).then(() => {
+      if (this._indexBuild !== task) return;
+      this._indexedRoots.add(root);
+      if (content) this._contentReady.add(root);
+    }).catch((error) => {
+      if (this._indexBuild === task) this.onIndexError({ root, error: String(error) });
+      throw error;
+    }).finally(() => {
+      if (this._indexBuild === task) this._indexBuild = null;
+    });
+    return task.promise;
+  }
+
   forceReindex() {
     const root = this._root;
-    if (this._scope === 'content') {
-      startIndex(root, true, true).catch(() => {});
-      this._contentIndexed.add(root);
-      this._contentReady.delete(root);
-      this.runContentQuery();
-      return;
-    }
-    if (this._scope !== 'tree') return;
-    this._treeBase = null;
-    startIndex(root, false, true).catch(() => {});
-    this._indexedRoots.add(root);
-    this.runTreeQuery();
+    if (this._scope !== 'tree' && this._scope !== 'content') return;
+    const content = this._scope === 'content';
+    this.ensureIndexBuild(root, content, true).catch(() => {}); // reported by ensureIndexBuild
+    if (content) this.runContentQuery();
+    else this.runTreeQuery();
   }
 
   onKey(e) {
