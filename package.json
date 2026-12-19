@@ -1,9 +1,11 @@
 {
   "name": "patina",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
     "test": "vitest run",
+    "verify:release": "node scripts/verify-release.mjs",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage"
   },

@@ -138,3 +138,60 @@ fn release01_rejects_future_schema() {
     assert!(run_migrations(&conn).is_err());
     assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), future);
 }
+
+
+#[cfg(test)]
+mod release04_migration_tests {
+    use super::*;
+
+    #[test]
+    fn release04_all_supported_schema_versions_upgrade_and_reopen() {
+        for start in 0..=MIGRATIONS.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("upgrade.db");
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;").unwrap();
+                for (i, sql) in MIGRATIONS[..start].iter().enumerate() {
+                    conn.execute_batch(sql).unwrap();
+                    conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+                }
+                if start >= 1 {
+                    conn.execute("INSERT INTO file_tags(path, tag_id) VALUES ('legacy', 'urgent')", []).unwrap();
+                }
+                if start >= 3 {
+                    conn.execute("INSERT INTO versions(id, path, ts, size, hash) VALUES (9, 'legacy', 1, 3, 'old-hash')", []).unwrap();
+                }
+                if start >= 4 {
+                    conn.execute("INSERT INTO relationships(a,b) VALUES ('legacy','other')", []).unwrap();
+                }
+                if start >= 6 {
+                    conn.execute("INSERT INTO file_edges(src,dst,kind) VALUES ('legacy','other','manual')", []).unwrap();
+                }
+                if start >= 12 {
+                    conn.execute("UPDATE versions SET strategy='chunked' WHERE id=9", []).unwrap();
+                    conn.execute("INSERT INTO version_chunks(version_id,chunk_order,chunk_hash,chunk_size) VALUES (9,0,'old-chunk',3)", []).unwrap();
+                }
+                run_migrations(&conn).unwrap_or_else(|e| panic!("migration from {start}: {e}"));
+            }
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            run_migrations(&conn).unwrap();
+            assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), MIGRATIONS.len() as i64);
+            assert_eq!(conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+            assert_eq!(conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            if start >= 1 {
+                assert_eq!(conn.query_row("SELECT tag_id FROM file_tags WHERE path='legacy'", [], |r| r.get::<_, String>(0)).unwrap(), "urgent");
+            }
+            if start >= 3 {
+                assert_eq!(conn.query_row("SELECT hash FROM versions WHERE id=9", [], |r| r.get::<_, String>(0)).unwrap(), "old-hash");
+            }
+            if start >= 4 {
+                assert_eq!(conn.query_row("SELECT count(*) FROM file_edges WHERE src='legacy' AND dst='other' AND kind='manual'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            }
+            if start >= 12 {
+                assert_eq!(conn.query_row("SELECT chunk_hash FROM version_chunks WHERE version_id=9", [], |r| r.get::<_, String>(0)).unwrap(), "old-chunk");
+            }
+        }
+    }
+}

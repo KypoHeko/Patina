@@ -1,0 +1,22 @@
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+
+const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+const pkg = JSON.parse(read('package.json'));
+const config = JSON.parse(read('src-tauri/tauri.conf.json'));
+const lock = JSON.parse(read('package-lock.json'));
+const cargo = read('src-tauri/Cargo.toml');
+const cargoLock = read('src-tauri/Cargo.lock');
+const version = pkg.version;
+assert.match(version, /^\d+\.\d+\.\d+$/);
+assert.equal(config.version, version, 'Tauri version mismatch');
+assert.equal(cargo.match(/^\[package\]\s*\n[\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1], version, 'Cargo version mismatch');
+const rustPackage = cargoLock.split('[[package]]').find(block => /^name = "patina"\r?$/m.test(block));
+assert.equal(rustPackage?.match(/^version = "([^"]+)"/m)?.[1], version, 'Cargo.lock version mismatch');
+assert.equal(lock.name, pkg.name);
+assert.equal(lock.version, version, 'package-lock version mismatch');
+assert.equal(lock.packages?.['']?.version, version, 'package-lock root version mismatch');
+assert.deepEqual(lock.packages[''].devDependencies, pkg.devDependencies, 'npm dev dependency mismatch');
+assert.equal(config.app.security.assetProtocol.enable, false, 'Global asset protocol must remain disabled');
+assert.deepEqual(config.bundle.targets, ['nsis']);
+console.log(`Release manifests agree: ${version}`);
