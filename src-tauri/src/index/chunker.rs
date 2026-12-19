@@ -33,15 +33,18 @@ pub struct Chunk {
 
 /// Split a file into chunks. Chunks are not held in memory in full —
 /// we stream the file, find boundaries, and hash each chunk with BLAKE3.
+#[cfg(test)]
 pub fn chunk_file(path: &str) -> Result<Vec<Chunk>> {
-    let mut file = File::open(path).map_err(Error::Io)?;
-    let meta = file.metadata().map_err(Error::Io)?;
-    if meta.len() == 0 {
-        // Empty file — a single empty chunk
-        let hash = blake3::Hasher::new().finalize().to_hex().to_string();
-        return Ok(vec![Chunk { hash, size: 0 }]);
-    }
+    let mut file = File::open(path)?;
+    Ok(scan_chunks(&mut file, |_, _| Ok(()))?.0)
+}
 
+/// Hash and split the same byte stream, publishing each completed chunk.
+fn scan_chunks<R: Read, F: FnMut(&Chunk, &[u8]) -> Result<()>>(
+    file: &mut R, mut publish: F,
+) -> Result<(Vec<Chunk>, u64, String)> {
+    let mut whole = blake3::Hasher::new();
+    let mut total = 0u64;
     let mut chunks = Vec::new();
     let mut buf = Vec::with_capacity(CHUNK_MAX);
     let mut window = [0u8; WINDOW_SIZE];
@@ -73,6 +76,8 @@ pub fn chunk_file(path: &str) -> Result<Vec<Chunk>> {
             Err(e) => return Err(Error::Io(e)),
         };
 
+        whole.update(&read_buf[..n]);
+        total = total.checked_add(n as u64).ok_or_else(|| Error::Operation("file too large".into()))?;
         for &b in &read_buf[..n] {
             // Remove the old byte from the window, add the new one
             let old = window[wi];
@@ -87,22 +92,28 @@ pub fn chunk_file(path: &str) -> Result<Vec<Chunk>> {
 
             if buf.len() >= CHUNK_MIN && (fp & CHUNK_MASK as u64) == 0 {
                 // Chunk boundary
-                chunks.push(hash_chunk(&buf));
+                let chunk = hash_chunk(&buf);
+                publish(&chunk, &buf)?;
+                chunks.push(chunk);
                 buf.clear();
             } else if buf.len() >= CHUNK_MAX {
                 // Hard limit — cut here
-                chunks.push(hash_chunk(&buf));
+                let chunk = hash_chunk(&buf);
+                publish(&chunk, &buf)?;
+                chunks.push(chunk);
                 buf.clear();
             }
         }
     }
 
     // Remainder — the last chunk
-    if !buf.is_empty() {
-        chunks.push(hash_chunk(&buf));
+    if !buf.is_empty() || chunks.is_empty() {
+        let chunk = hash_chunk(&buf);
+        publish(&chunk, &buf)?;
+        chunks.push(chunk);
     }
 
-    Ok(chunks)
+    Ok((chunks, total, whole.finalize().to_hex().to_string()))
 }
 
 /// Hash a chunk's contents with BLAKE3.
@@ -116,6 +127,7 @@ fn hash_chunk(data: &[u8]) -> Chunk {
 
 /// Read the given chunks and reassemble the file.
 /// Chunks are read from `chunks_dir` in the order given by `hashes`.
+#[cfg(test)]
 pub fn reassemble(chunks_dir: &std::path::Path, hashes: &[String]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for h in hashes {
@@ -130,6 +142,7 @@ pub fn reassemble(chunks_dir: &std::path::Path, hashes: &[String]) -> Result<Vec
 /// Memory is bounded by the maximum chunk size, not the file size.
 /// A failed operation may leave complete orphan blocks, never partial blocks
 /// at their final names. Caller serializes publication with metadata deletion.
+#[cfg(test)]
 pub fn store_chunks(
     chunks_dir: &std::path::Path,
     path: &str,
@@ -146,25 +159,7 @@ pub fn store_chunks(
         if blake3::hash(&data).to_hex().as_str() != chunk.hash {
             return Err(Error::Operation("source changed while storing chunks".into()));
         }
-        let dest = chunks_dir.join(&chunk.hash);
-        match File::open(&dest) {
-            Ok(mut existing) => {
-                // Compare without allocating a second unbounded buffer.
-                let mut check = vec![0; size];
-                existing.read_exact(&mut check)?;
-                if check != data || existing.read(&mut [0u8; 1])? != 0 {
-                    return Err(Error::Operation("existing CAS chunk is corrupt".into()));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut tmp = tempfile::Builder::new()
-                    .prefix(".patina-chunk-").tempfile_in(chunks_dir)?;
-                tmp.write_all(&data)?;
-                tmp.as_file().sync_all()?;
-                tmp.persist_noclobber(&dest).map_err(|e| Error::Io(e.error))?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+        publish_chunk(chunks_dir, chunk, &data)?;
     }
     if file.read(&mut [0u8; 1])? != 0 {
         return Err(Error::Operation("source grew while storing chunks".into()));
@@ -172,8 +167,58 @@ pub fn store_chunks(
     Ok(())
 }
 
+fn publish_chunk(chunks_dir: &std::path::Path, chunk: &Chunk, data: &[u8]) -> Result<()> {
+    let size = data.len();
+    let dest = chunks_dir.join(&chunk.hash);
+    match File::open(&dest) {
+        Ok(mut existing) => {
+            // Compare without allocating a second unbounded buffer.
+            let mut check = vec![0; size];
+            existing.read_exact(&mut check)?;
+            if check.as_slice() != data || existing.read(&mut [0u8; 1])? != 0 {
+                return Err(Error::Operation("existing CAS chunk is corrupt".into()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".patina-chunk-").tempfile_in(chunks_dir)?;
+            tmp.write_all(data)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&dest).map_err(|e| Error::Io(e.error))?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Single source pass. The caller must serialize CAS publication with GC.
+/// Changes detected by size or mtime abort; this is not a filesystem snapshot.
+pub fn snapshot_chunks(chunks_dir: &std::path::Path, path: &str, expected_size: u64)
+    -> Result<(Vec<Chunk>, u64, String)> {
+    std::fs::create_dir_all(chunks_dir)?;
+    let mut file = File::open(path)?;
+    let before = file.metadata()?;
+    if !before.is_file() || before.len() != expected_size {
+        return Err(Error::Operation("source changed before snapshot".into()));
+    }
+    let mtime = before.modified()?;
+    let result = scan_chunks(&mut file, |chunk, data| publish_chunk(chunks_dir, chunk, data))?;
+    let after = file.metadata()?;
+    let current = std::fs::metadata(path)?;
+    if result.1 != expected_size || after.len() != expected_size || current.len() != expected_size
+        || after.modified()? != mtime || current.modified()? != mtime {
+        return Err(Error::Operation("source changed during snapshot".into()));
+    }
+    Ok(result)
+}
+
 /// Check the exact ordered CAS payload before committing a version row.
 pub fn verify_chunks(chunks_dir: &std::path::Path, chunks: &[Chunk], size: u64, hash: &str) -> Result<()> {
+    write_verified_chunks(chunks_dir, chunks, size, hash, &mut std::io::sink())
+}
+
+/// Stream verified chunks to a temporary destination, never the live file.
+pub fn write_verified_chunks<W: Write>(chunks_dir: &std::path::Path, chunks: &[Chunk], size: u64, hash: &str, out: &mut W) -> Result<()> {
     let mut total = 0u64;
     let mut whole = blake3::Hasher::new();
     for chunk in chunks {
@@ -186,7 +231,9 @@ pub fn verify_chunks(chunks_dir: &std::path::Path, chunks: &[Chunk], size: u64, 
             return Err(Error::Operation("CAS chunk verification failed".into()));
         }
         whole.update(&data);
-        total += n as u64;
+        total = total.checked_add(n as u64).filter(|&n| n <= size)
+            .ok_or_else(|| Error::Operation("CAS payload exceeds expected size".into()))?;
+        out.write_all(&data)?;
     }
     if total != size || whole.finalize().to_hex().as_str() != hash {
         return Err(Error::Operation("CAS payload verification failed".into()));
@@ -211,6 +258,27 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn single_pass_snapshot_matches_existing_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let store = dir.path().join("chunks");
+        let bytes = vec![17u8; CHUNK_MAX + 123];
+        std::fs::write(&src, &bytes).unwrap();
+        let path = src.to_str().unwrap();
+        let expected = chunk_file(path).unwrap();
+        let (chunks, size, hash) = snapshot_chunks(&store, path, bytes.len() as u64).unwrap();
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+        assert_eq!(chunks.len(), expected.len());
+        for (a, b) in chunks.iter().zip(expected.iter()) {
+            assert_eq!(a.hash, b.hash);
+            assert_eq!(a.size, b.size);
+        }
+        verify_chunks(&store, &chunks, size, &hash).unwrap();
+        assert!(snapshot_chunks(&store, path, size + 1).is_err());
+    }
 
     #[test]
     fn rejects_changed_source_and_corrupt_existing_chunk() {

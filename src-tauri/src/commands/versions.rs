@@ -118,16 +118,10 @@ fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path,
         // in `snapshot_version` after `do_snapshot`.
     } else {
         // ── chunked strategy ──
-        // The hash is needed for the "did the file change" check; the chunker
-        // streams the content. This is a second pass over the file (see the
-        // deferred bugs #5–#7 about the chunker).
-        let hash = hasher::hash_file(path).map_err(Error::Io)?;
-
-        let chunks = chunker::chunk_file(path)?;
+        // Keep CAS publication serialized with deletion, as in PAT-003.
         let mut conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        chunker::store_chunks(&chunks_dir, path, &chunks)?;
-        chunker::verify_chunks(&chunks_dir, &chunks, file_size, &hash)?;
+        let (chunks, file_size, hash) = chunker::snapshot_chunks(&chunks_dir, path, file_size)?;
         // If a legacy row already exists, verify its manifest too. Do not
         // silently accept a broken safety snapshot.
         if versions::has_hash_for_path(&tx, path, &hash)? {
@@ -241,17 +235,19 @@ fn maybe_train_dict_with_dir(
 /// up on ordinary errors. A process crash may leave a temporary file behind.
 fn atomic_write(dest: &Path, data: &[u8], replace_existing: bool) -> Result<()> {
     use std::io::Write;
-
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| Error::Operation(format!("restore target has no parent: {}", dest.display())))?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".patina-restore-")
-        .tempfile_in(parent)?;
+    let mut tmp = restore_temp(dest)?;
     tmp.write_all(data)?;
-    tmp.as_file().sync_all()?;
+    publish_temp(tmp, dest, replace_existing)
+}
 
+fn restore_temp(dest: &Path) -> Result<tempfile::NamedTempFile> {
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| Error::Operation(format!("restore target has no parent: {}", dest.display())))?;
+    Ok(tempfile::Builder::new().prefix(".patina-restore-").tempfile_in(parent)?)
+}
+
+fn publish_temp(tmp: tempfile::NamedTempFile, dest: &Path, replace_existing: bool) -> Result<()> {
+    tmp.as_file().sync_all()?;
     // Never unlink the destination as a fallback. If it was absent when the
     // restore began, do not overwrite a file that appeared in the meantime.
     let published = if replace_existing {
@@ -293,34 +289,51 @@ fn do_restore(
         Err(e) => return Err(Error::Io(e)),
     };
 
-    let data = match v.strategy.as_str() {
+    let mut tmp = restore_temp(dest)?;
+    let size = u64::try_from(v.size).map_err(|_| Error::Operation("invalid version size".into()))?;
+    match v.strategy.as_str() {
         "full" => {
-            let blob = versions_dir.join(&v.hash);
-            std::fs::read(&blob)?
+            let mut blob = std::fs::File::open(versions_dir.join(&v.hash))?;
+            copy_verified(&mut blob, &mut tmp, size, &v.hash)?;
         }
         "zstd" => {
-            let blob = versions_dir.join(format!("{}.zst", &v.hash));
-            let compressed = std::fs::read(&blob).map_err(Error::Io)?;
+            use std::io::Write;
+            let compressed = std::fs::read(versions_dir.join(format!("{}.zst", &v.hash)))?;
             let dicts_dir = version_compress::dicts_dir(versions_dir);
-            version_compress::decompress_verified(&compressed, &dicts_dir, v.dict_id, v.size, &v.hash)?.0
+            let (data, _) = version_compress::decompress_verified(&compressed, &dicts_dir, v.dict_id, v.size, &v.hash)?;
+            verify_restore_data(&data, v.size, &v.hash)?;
+            tmp.write_all(&data)?;
         }
         "chunked" => {
-            let chunks_dir = versions_dir.join("chunks");
-            let chunk_list = versions::get_chunks(&conn, id)?;
-            let hashes: Vec<String> = chunk_list.iter().map(|(h, _)| h.clone()).collect();
-            chunker::reassemble(&chunks_dir, &hashes)?
+            let chunks = versions::get_chunks(&conn, id)?.into_iter()
+                .map(|(hash, size)| chunker::Chunk { hash, size }).collect::<Vec<_>>();
+            chunker::write_verified_chunks(&versions_dir.join("chunks"), &chunks, size, &v.hash, &mut tmp)?;
         }
-        _ => {
-            return Err(Error::Operation(format!("unknown strategy: {}", v.strategy)));
-        }
-    };
+        _ => return Err(Error::Operation(format!("unknown strategy: {}", v.strategy))),
+    }
     drop(conn);
-    // Reject corrupt data before taking a safety snapshot or touching the target.
-    verify_restore_data(&data, v.size, &v.hash)?;
     if replace_existing {
         do_snapshot(db, versions_dir, &v.path)?;
     }
-    atomic_write(dest, &data, replace_existing)
+    publish_temp(tmp, dest, replace_existing)
+}
+
+fn copy_verified<R: std::io::Read, W: std::io::Write>(input: &mut R, output: &mut W, size: u64, hash: &str) -> Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut whole = blake3::Hasher::new();
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 { break; }
+        total = total.checked_add(n as u64).filter(|&n| n <= size)
+            .ok_or_else(|| Error::Operation("version exceeds expected size".into()))?;
+        whole.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+    }
+    if total != size || whole.finalize().to_hex().as_str() != hash {
+        return Err(Error::Operation("version content failed integrity verification".into()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -446,6 +459,46 @@ mod cas_tests {
         do_snapshot(&db, &store, path).unwrap();
         let conn = db.lock().unwrap();
         assert_eq!(versions::list_for(&conn, path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn streaming_chunked_restore_roundtrip_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("versions");
+        std::fs::create_dir(&store).unwrap();
+        let db = database();
+        let src = dir.path().join("large.bin");
+        let original = vec![42u8; CHUNK_THRESHOLD as usize + 1];
+        std::fs::write(&src, &original).unwrap();
+        let path = src.to_str().unwrap();
+        do_snapshot(&db, &store, path).unwrap();
+        let (id, last_hash) = {
+            let conn = db.lock().unwrap();
+            let v = versions::list_for(&conn, path).unwrap().remove(0);
+            let chunks = versions::get_chunks(&conn, v.id).unwrap();
+            assert!(chunks.len() > 1);
+            (v.id, chunks.last().unwrap().0.clone())
+        };
+        std::fs::write(&src, b"current").unwrap();
+        do_restore(&db, &store, id).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+        std::fs::write(&src, b"keep me").unwrap();
+        std::fs::write(store.join("chunks").join(last_hash), b"corrupt").unwrap();
+        assert!(do_restore(&db, &store, id).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"keep me");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn streaming_full_copy_checks_size_and_hash() {
+        let bytes = vec![7u8; 700_000];
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let mut out = Vec::new();
+        copy_verified(&mut bytes.as_slice(), &mut out, bytes.len() as u64, &hash).unwrap();
+        assert_eq!(out, bytes);
+        assert!(copy_verified(&mut bytes.as_slice(), &mut std::io::sink(), 1, &hash).is_err());
+        assert!(copy_verified(&mut bytes.as_slice(), &mut std::io::sink(), bytes.len() as u64 + 1, &hash).is_err());
+        assert!(copy_verified(&mut bytes.as_slice(), &mut std::io::sink(), bytes.len() as u64, "bad").is_err());
     }
 
     #[test]
