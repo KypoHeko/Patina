@@ -61,3 +61,18 @@ describe('CommandPalette — content search clears loading on empty results', ()
     expect(update).not.toHaveBeenCalled();
   });
 });
+
+ it('clears cached readiness after a failed index build', () => {
+    const palette = openPalette();
+    const root = palette._root;
+    palette._contentIndexed.add(root);
+    palette._contentReady.add(root);
+    palette._indexedRoots.add(root);
+    palette._treeBase = [];
+    palette.onIndexError({ root, error: 'injected' });
+    expect(palette._contentIndexed.has(root)).toBe(false);
+    expect(palette._contentReady.has(root)).toBe(false);
+    expect(palette._indexedRoots.has(root)).toBe(false);
+    expect(palette._treeBase).toBeNull();
+    palette.close();
+ });

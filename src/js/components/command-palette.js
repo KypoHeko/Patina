@@ -51,6 +51,7 @@ export class CommandPalette extends Component {
     // Index freshness is now maintained by the backend (recursive watcher); on an
     // event we just re-run the current query.
     onEvent('index:ready', (root) => this.onIndexReady(root));
+    onEvent('index:error', (report) => this.onIndexError(report));
     onEvent('index:changed', () => this.onIndexEvent());
     this.on(document, 'keydown', (e) => {
       if (this._open) this.onKey(e);

@@ -20,7 +20,7 @@ export const TreeSearchMixin = {
   ensureIndexed(root) {
     if (this._indexedRoots.has(root)) return Promise.resolve();
     this._indexedRoots.add(root);
-    return startIndex(root, false).catch(() => {});
+    return startIndex(root, false).catch((error) => this.onIndexError({ root, error: String(error) }));
   },
 
   // Normal mode — server-side substring search (little data over IPC).

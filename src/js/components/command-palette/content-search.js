@@ -33,7 +33,7 @@ export const ContentSearchMixin = {
     if (this._contentReady.has(root)) return Promise.resolve();
     if (!this._contentIndexed.has(root)) {
       this._contentIndexed.add(root);
-      startIndex(root, true).catch(() => {});
+      startIndex(root, true).catch((error) => this.onIndexError({ root, error: String(error) }));
     }
     return Promise.resolve();
   },
@@ -44,6 +44,20 @@ export const ContentSearchMixin = {
   onIndexReady(root) {
     if (root) this._contentReady.add(root);
     this.onIndexEvent();
+  },
+
+  onIndexError(report) {
+    if (!report?.root) return;
+    this._contentIndexed.delete(report.root);
+    this._contentReady.delete(report.root);
+    this._indexedRoots.delete(report.root);
+    if (this._root === report.root) {
+      this._treeBase = null;
+      if (this._open) this.bus.emit('shortcut:hint', {
+        text: `Index build failed; results may be stale: ${report.error}`, type: 'error'
+      });
+    }
+    console.warn('Index build failed; results may be stale:', report.error);
   },
 
   // Full-text content search: the server already selected the matches,

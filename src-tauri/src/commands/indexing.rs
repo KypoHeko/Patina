@@ -213,18 +213,19 @@ pub(crate) fn build_all(app: &AppHandle, root: &str, content: bool) -> Result<()
         .min_depth(1)
         .into_iter()
         .filter_entry(|e| !text_detect::is_ignored_dir(e))
-        .filter_map(|e| e.ok())
     {
+        let entry = entry.map_err(|e| Error::Operation(format!("index scan incomplete: {e}")))?;
         if rows.len() >= SCAN_LIMIT {
-            break;
+            return Err(Error::Operation(format!("index scan exceeds {SCAN_LIMIT} entries; previous index retained")));
         }
         let path = entry.path();
-        if let Some(row) = build_row(path) {
+        {
+            let row = build_row(path).ok_or_else(|| Error::Operation(format!("cannot index metadata: {}", path.display())))?;
             if content
                 && !row.is_dir
                 && text_detect::is_text(path, row.size)
-                && let Ok(bytes) = std::fs::read(path)
             {
+                let bytes = std::fs::read(path)?;
                 content_rows.push(content_index::ContentRow {
                     path: row.path.clone(),
                     body: String::from_utf8_lossy(&bytes).into_owned(),
@@ -261,6 +262,13 @@ pub(crate) fn build_all(app: &AppHandle, root: &str, content: bool) -> Result<()
         edges::replace_derived_subtree(&mut conn, root, &edges)?;
     }
     Ok(())
+}
+
+fn publish_build_result(app: &AppHandle, root: &str, content: bool) {
+    match build_all(app, root, content) {
+        Ok(()) => { let _ = app.emit("index:ready", root); }
+        Err(error) => { let _ = app.emit("index:error", serde_json::json!({"root": root, "error": error.to_string()})); }
+    }
 }
 
 /// The index (re)build strategy when `start_index` is called for a root.
@@ -316,8 +324,7 @@ pub async fn start_index(
             // build_all is a synchronous blocking walk + transactions: spawn_blocking
             // so we do not occupy an async-runtime worker for the whole index build.
             tauri::async_runtime::spawn_blocking(move || {
-                let _ = build_all(&app2, &root2, content);
-                let _ = app2.emit("index:ready", &root2);
+                publish_build_result(&app2, &root2, content_active);
             });
         }
         IndexPlan::Rescan => {
@@ -326,8 +333,7 @@ pub async fn start_index(
             // which meant derived edges (links/mentions) were never refreshed on
             // a rescan — the graph showed stale or no relationships.
             tauri::async_runtime::spawn_blocking(move || {
-                let _ = build_all(&app2, &root2, content_active);
-                let _ = app2.emit("index:ready", &root2);
+                publish_build_result(&app2, &root2, content_active);
             });
         }
     }
