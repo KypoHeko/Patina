@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema/0013_dict_zstd_count.sql"),
     include_str!("schema/0014_file_identity.sql"),
     include_str!("schema/0015_metadata_identity.sql"),
+    include_str!("schema/0016_identity_tags.sql"),
 ];
 
 pub fn open(app: &AppHandle) -> Result<Connection> {
@@ -120,6 +121,6 @@ mod metadata_identity_migration_tests {
         assert_eq!(conn.query_row("SELECT chunk_hash FROM version_chunks WHERE version_id = 7", [], |r| r.get::<_, String>(0)).unwrap(), "chunk");
         assert_eq!(conn.query_row("SELECT hash FROM versions WHERE id = 7", [], |r| r.get::<_, String>(0)).unwrap(), "hash");
         assert!(conn.execute("UPDATE versions SET identity_id = 999 WHERE id = 7", []).is_err());
-        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 15);
+        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), MIGRATIONS.len() as i64);
     }
 }

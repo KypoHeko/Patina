@@ -81,3 +81,40 @@ pub async fn tag_counts(app: AppHandle) -> Result<HashMap<String, i64>> {
     .await
     .map_err(|e| Error::Operation(format!("tag counts interrupted: {e}")))?
 }
+
+// Explicit pilot commands. Do not mix with legacy path-based tag operations.
+fn parse_identity_id(value: &str) -> Result<i64> {
+    value.parse::<i64>().ok().filter(|id| *id > 0)
+        .ok_or_else(|| Error::Operation("invalid expected identity ID".into()))
+}
+
+async fn change_identity_tag(app: AppHandle, path: String, expected_identity_id: String, tag_id: String, present: bool) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = parse_identity_id(&expected_identity_id)?;
+        let state = app.state::<AppState>();
+        let mut conn = state.db()?;
+        let native = crate::platform::identity::observe(std::path::Path::new(&path))?;
+        crate::index::identity_tags::set(&mut conn, &path, &native, id, &tag_id, present)
+    }).await.map_err(|e| Error::Operation(format!("identity tag update interrupted: {e}")))?
+}
+
+#[tauri::command]
+pub async fn assign_identity_tag(app: AppHandle, path: String, expected_identity_id: String, tag_id: String) -> Result<()> {
+    change_identity_tag(app, path, expected_identity_id, tag_id, true).await
+}
+
+#[tauri::command]
+pub async fn remove_identity_tag(app: AppHandle, path: String, expected_identity_id: String, tag_id: String) -> Result<()> {
+    change_identity_tag(app, path, expected_identity_id, tag_id, false).await
+}
+
+#[tauri::command]
+pub async fn list_identity_tags(app: AppHandle, path: String, expected_identity_id: String) -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = parse_identity_id(&expected_identity_id)?;
+        let state = app.state::<AppState>();
+        let conn = state.db_read()?;
+        let native = crate::platform::identity::observe(std::path::Path::new(&path))?;
+        crate::index::identity_tags::list(&conn, &path, &native, id)
+    }).await.map_err(|e| Error::Operation(format!("identity tag listing interrupted: {e}")))?
+}
