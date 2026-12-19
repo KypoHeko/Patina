@@ -9,22 +9,17 @@
 //! --------------------------------------------------------------------
 //! Blobs (`versions/<hash>.zst`) and chunks (`chunks/<hash>`) are addressed by
 //! content and shared between versions, so they can only be deleted when no
-//! references to the hash remain (refcount == 0). To keep garbage collection
-//! from wiping out live data, one invariant holds:
-//!
-//!   *The referencing row in the DB always appears BEFORE the content lands on
-//!    disk, and the garbage collector checks refcount and deletes the file under
-//!    the same `state.db()` acquisition.*
-//!
-//! Then by the time a blob/chunk materializes on disk, the refcount for its hash
-//! is already non-zero, and GC (`delete_version`), running under the same lock,
-//! cannot consider it orphaned. The heavy content write meanwhile happens
-//! OUTSIDE the lock — holding the DB locked for multi-megabyte IO is not allowed.
+//! references to the hash remain (refcount == 0). Small zstd objects are
+//! published and verified under the DB lock before their rows are inserted.
+//! Chunked objects still use the older row-before-content protocol; crash
+//! recovery for those objects is a separate task.
+
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager};
+use rusqlite::OptionalExtension;
 
 use crate::error::{Error, Result};
 use crate::index::versions::{self, Version};
@@ -58,11 +53,8 @@ fn now_millis() -> i64 {
 /// - < 15 MB: zstd compression (with a dictionary, if trained)
 /// - >= 15 MB: chunk splitting
 ///
-/// The order of operations is dictated by the consistency invariant (see the
-/// module header): first the version row is inserted under the lock (and for
-/// chunked, its chunk rows too), and only then is the content written to disk
-/// outside the lock. If the content write fails, the row is rolled back so no
-/// version is left without its blob/chunks.
+/// Small zstd objects are published before inserting their version rows.
+/// Chunked objects still insert rows before storing chunks.
 fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path, path: &str) -> Result<()> {
     let meta = std::fs::metadata(path).map_err(Error::Io)?;
     if !meta.is_file() {
@@ -79,44 +71,49 @@ fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path,
         // "did the file change" check) and the bytes (for compression) in one read.
         let (hash, file_data) = hasher::hash_and_read(path).map_err(Error::Io)?;
 
-        // Short lock: check "is this state already saved" + the current dictionary.
-        // has_hash_for_path (not latest_hash) — so we do not create duplicates
-        // when the file already matches some old version (e.g. after a restore).
+        let size = file_data.len() as i64;
         let dict_id = {
             let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
-            if versions::has_hash_for_path(&conn, path, &hash)? {
-                return Ok(());
-            }
             versions::current_dict_id(&conn)?
         };
-
-        // Compression — outside the lock (this is CPU work, no need to hold the DB).
         let (compressed, used_dict) = version_compress::compress(&file_data, &dicts_dir, dict_id)?;
-
         let blob = versions_dir.join(format!("{hash}.zst"));
 
-        // C4: insert the referencing row BEFORE writing the blob. The repeated
-        // has_hash_for_path check under the lock rules out a race with a
-        // concurrent snapshot of the same version that may have inserted while we
-        // were compressing.
-        let new_id = {
-            let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
-            if versions::has_hash_for_path(&conn, path, &hash)? {
-                return Ok(());
+        // Serialize publication and metadata with the existing GC mutex.
+        // Unlike chunks, these objects are small; publish before inserting a
+        // row. A failed insert may leave an orphan, but not a broken reference.
+        let mut conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actual_dict = match std::fs::read(&blob) {
+            Ok(existing) => {
+                let preferred = tx.query_row(
+                    "SELECT dict_id FROM versions WHERE hash = ?1 AND strategy = 'zstd' ORDER BY id LIMIT 1",
+                    [&hash], |r| r.get::<_, Option<i64>>(0),
+                ).optional()?.flatten();
+                let (_, actual) = version_compress::decompress_verified(
+                    &existing, &dicts_dir, preferred, size, &hash,
+                )?;
+                actual
             }
-            let label = versions::next_label(&conn, path)?;
-            versions::insert(&conn, path, now_millis(), file_size as i64, &hash, &label, "zstd", used_dict)?
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (_, actual) = version_compress::decompress_verified(
+                    &compressed, &dicts_dir, used_dict, size, &hash,
+                )?;
+                atomic_write(&blob, &compressed, false)?;
+                actual
+            }
+            Err(e) => return Err(e.into()),
         };
-
-        // Materialize the blob outside the lock. If the file does not exist yet,
-        // write it; if the write fails, roll back the just-inserted row so no
-        // version is left referencing a non-existent blob.
-        if !blob.exists()
-            && let Err(e) = std::fs::write(&blob, &compressed).map_err(Error::Io) {
-                let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
-                let _ = versions::delete(&conn, new_id);
-                return Err(e);
-            }
+        // Repair legacy aliases only after verifying the physical bytes.
+        tx.execute(
+            "UPDATE versions SET dict_id = ?1 WHERE hash = ?2 AND strategy = 'zstd'",
+            rusqlite::params![actual_dict, hash],
+        )?;
+        if !versions::has_hash_for_path(&tx, path, &hash)? {
+            let label = versions::next_label(&tx, path)?;
+            versions::insert(&tx, path, now_millis(), size, &hash, &label, "zstd", actual_dict)?;
+        }
+        tx.commit()?;
 
         // NOTE: dictionary training/retraining happens in one place —
         // in `snapshot_version` after `do_snapshot`.
@@ -172,6 +169,9 @@ fn maybe_train_dict_with_dir(
     db: &std::sync::Mutex<rusqlite::Connection>,
     versions_dir: &Path,
 ) -> Result<()> {
+    // Only one training job may allocate a dictionary id at a time.
+    static TRAINING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _training = TRAINING.lock().map_err(|_| Error::Operation("training lock poisoned".into()))?;
     let dicts_dir = version_compress::dicts_dir(versions_dir);
 
     // Current state: how many zstd versions accumulated, at what count the last
@@ -193,26 +193,26 @@ fn maybe_train_dict_with_dir(
     let max_samples = 20;
     let max_sample_size = 1024 * 1024;
 
-    let rows: Vec<(String, Option<i64>)> = {
+    let rows: Vec<(String, Option<i64>, i64)> = {
         let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
         conn
-            .prepare("SELECT hash, dict_id FROM versions WHERE strategy = 'zstd' ORDER BY ts DESC LIMIT ?1")?
+            .prepare("SELECT hash, dict_id, size FROM versions WHERE strategy = 'zstd' ORDER BY ts DESC LIMIT ?1")?
             .query_map([max_samples as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
 
     let mut samples = Vec::new();
-    for (hash, dict_id) in &rows {
+    for (hash, dict_id, size) in &rows {
         let blob = versions_dir.join(format!("{hash}.zst"));
         if !blob.exists() {
             // The blob is not materialized yet (incl. an in-flight snapshot) — skip.
             continue;
         }
         let compressed = std::fs::read(&blob).map_err(Error::Io)?;
-        match version_compress::decompress(&compressed, &dicts_dir, *dict_id) {
-            Ok(data) => {
+        match version_compress::decompress_verified(&compressed, &dicts_dir, *dict_id, *size, hash) {
+            Ok((data, _)) => {
                 // Cap the sample size
                 if data.len() <= max_sample_size {
                     samples.push(data);
@@ -234,17 +234,18 @@ fn maybe_train_dict_with_dir(
     // New dictionary id = max existing + 1 (or 1 if none).
     // The id is only used for the dict-<id>.zstd file name; it no longer
     // determines the retraining logic — zstd_count_at_train does that.
-    let new_id = current_dict_id.unwrap_or(0) + 1;
-
-    let dict_path = version_compress::train_dict(&dicts_dir, &samples, new_id)?;
-    let dict_data = std::fs::read(&dict_path).map_err(Error::Io)?;
-
-    {
-        let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
-        // Remember at what zstd-version count the dictionary was trained —
-        // a future should_retrain measures the interval from this value.
-        versions::insert_dict(&conn, now_millis(), dict_data.len() as i64, zstd_count as i64)?;
+    let mut new_id = current_dict_id.unwrap_or(0) + 1;
+    // Skip orphan dictionary files left by an interrupted training run.
+    while version_compress::dict_file(&dicts_dir, new_id).try_exists()? {
+        new_id += 1;
     }
+    let dict_path = version_compress::train_dict(&dicts_dir, &samples, new_id)?;
+    let dict_data = std::fs::read(&dict_path)?;
+    let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
+    conn.execute(
+        "INSERT INTO zstd_dicts (id, ts, size, zstd_count_at_train) VALUES (?1, ?2, ?3, ?4)",
+        (new_id, now_millis(), dict_data.len() as i64, zstd_count as i64),
+    )?;
 
     Ok(())
 }
@@ -317,7 +318,7 @@ fn do_restore(
             let blob = versions_dir.join(format!("{}.zst", &v.hash));
             let compressed = std::fs::read(&blob).map_err(Error::Io)?;
             let dicts_dir = version_compress::dicts_dir(versions_dir);
-            version_compress::decompress(&compressed, &dicts_dir, v.dict_id)?
+            version_compress::decompress_verified(&compressed, &dicts_dir, v.dict_id, v.size, &v.hash)?.0
         }
         "chunked" => {
             let chunks_dir = versions_dir.join("chunks");
@@ -390,6 +391,79 @@ mod restore_tests {
         assert!(verify_restore_data(b"good", 5, &hash).is_err());
         assert!(verify_restore_data(b"evil", 4, &hash).is_err());
         assert!(verify_restore_data(b"good", -1, &hash).is_err());
+    }
+}
+
+#[cfg(test)]
+mod cas_tests {
+    use super::*;
+
+    fn database() -> std::sync::Mutex<rusqlite::Connection> {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in [
+            include_str!("../index/schema/0003_versions.sql"),
+            include_str!("../index/schema/0010_version_label.sql"),
+            include_str!("../index/schema/0011_version_strategy.sql"),
+            include_str!("../index/schema/0012_version_chunks.sql"),
+            include_str!("../index/schema/0013_dict_zstd_count.sql"),
+        ] { conn.execute_batch(sql).unwrap(); }
+        std::sync::Mutex::new(conn)
+    }
+
+    fn samples() -> Vec<Vec<u8>> {
+        (0..64).map(|i| format!("Sample document #{i}: common text pattern, shared words {i}. ")
+            .repeat(100).into_bytes()).collect()
+    }
+
+    #[test]
+    fn reuses_blob_after_dictionary_training_and_repairs_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("versions");
+        std::fs::create_dir(&store).unwrap();
+        let db = database();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let data = b"Sample document content with common text pattern. ".repeat(80);
+        std::fs::write(&a, &data).unwrap();
+        std::fs::write(&b, &data).unwrap();
+        let a = a.to_str().unwrap();
+        let b = b.to_str().unwrap();
+        do_snapshot(&db, &store, a).unwrap();
+        let hash = blake3::hash(&data).to_hex().to_string();
+        let blob = store.join(format!("{hash}.zst"));
+        let original = std::fs::read(&blob).unwrap();
+        version_compress::train_dict(&version_compress::dicts_dir(&store), &samples(), 1).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            assert_eq!(versions::insert_dict(&conn, 1, 100, 1).unwrap(), 1);
+            conn.execute("UPDATE versions SET dict_id = 1", []).unwrap();
+        }
+        do_snapshot(&db, &store, b).unwrap();
+        let conn = db.lock().unwrap();
+        assert_eq!(versions::list_for(&conn, a).unwrap()[0].dict_id, None);
+        assert_eq!(versions::list_for(&conn, b).unwrap()[0].dict_id, None);
+        assert_eq!(std::fs::read(&blob).unwrap(), original);
+    }
+
+    #[test]
+    fn concurrent_snapshots_share_one_valid_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("versions");
+        std::fs::create_dir(&store).unwrap();
+        let db = database();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, b"same payload").unwrap();
+        std::fs::write(&b, b"same payload").unwrap();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| do_snapshot(&db, &store, a.to_str().unwrap()));
+            let second = scope.spawn(|| do_snapshot(&db, &store, b.to_str().unwrap()));
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
+        let conn = db.lock().unwrap();
+        assert_eq!(versions::zstd_count(&conn).unwrap(), 2);
     }
 }
 
