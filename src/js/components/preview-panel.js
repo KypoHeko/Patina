@@ -179,19 +179,15 @@ export class PreviewPanel extends Component {
       const btn = e.target.closest('[data-restore]');
       const id = +btn.dataset.restore;
       if (!id) return;
-      // H2 (frontend): restoring a version overwrites the live file. The
-      // backend takes a safety snapshot first (C3 invariant), so the data is
-      // recoverable, but the UI gave no warning — a user browsing old versions
-      // who clicks "Switch" (RU: "Сменить") silently replaced their current
-      // file. Gate the action behind the same confirm dialog used elsewhere.
       const ver = this._versions.find((v) => v.id === id);
       const label = ver?.label || '';
+      const path = this._path;
       this.bus.emit('confirm:open', {
         title: t('pv.restoreTitle'),
         message: t('pv.restoreConfirm', { label }),
         confirmLabel: t('pv.btn.restore'),
-        danger: true,
-        onConfirm: () => this.doRestore(id),
+        danger: false,
+        onConfirm: () => { if (this._path === path) return this.doRestore(id); },
       });
       return;
     }
@@ -235,21 +231,14 @@ export class PreviewPanel extends Component {
   }
 
   async doRestore(id) {
+    const path = this._path;
     try {
-      await restoreVersion(id);
-      // After a restore the file matches the selected version — mark it as the
-      // "current" one in the UI. The backend's do_snapshot checked has_hash_for_path
-      // and did not create a duplicate if the state was already saved.
-      this._currentVerId = id;
-      this.bus.emit('fs:changed', { dirs: [parentPath(this._path)].filter(Boolean) });
-      this.bus.emit('shortcut:hint', t('pv.versionRestored'));
-      // Re-read the preview: the file content changed (restore overwrote it),
-      // mtime was updated, size may have changed. refreshPreview will show the
-      // fresh text and metadata. The fs:changed above also triggers refreshPreview
-      // (via the subscription), but it's cheap — Promise.all parallelizes the requests.
-      await this.refreshPreview();
+      const recovered = await restoreVersion(id);
+      this.bus.emit('fs:changed', { dirs: [parentPath(recovered || path)].filter(Boolean) });
+      this.bus.emit('shortcut:hint', t('pv.versionRestored', { path: recovered || path }));
+      if (this._path === path) await this.refreshPreview();
     } catch (err) {
-          this.bus.emit('shortcut:hint', { text: err.message || t('pv.restoreError'), type: 'error' });
+      this.bus.emit('shortcut:hint', { text: typeof err === 'string' ? err : err?.message || t('pv.restoreError'), type: 'error' });
     }
   }
 
@@ -319,9 +308,8 @@ export class PreviewPanel extends Component {
     const p = this._preview;
     const path = this._path;
     const vers = this._versions;
-    // The current version is the one matching the file on disk. By default it's
-    // the newest; after a restore or snapshot _currentVerId points to it explicitly.
-    const currentVersion = vers.find(v => v.id === this._currentVerId) || vers[0];
+    // Path-bound history cannot establish which version matches the live object.
+    const currentVersion = null;
 
     // ── Preview ──
     let previewHtml;
@@ -365,10 +353,7 @@ export class PreviewPanel extends Component {
             <span class="pv__info-val">${escapeHtml(createdStr)}</span>
           </div>
           ${this.tagsRowHtml()}
-          ${vers.length ? `<div class="pv__info-row">
-            <span class="pv__info-key">${escapeHtml(t('pv.info.version'))}</span>
-            <span class="pv__info-val pv__info-val--teal">${escapeHtml(currentVersion?.label || '—')} · ${escapeHtml(t('pv.info.current'))}</span>
-          </div>` : ''}
+
         </div>`;
     }
 

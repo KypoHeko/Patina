@@ -3,7 +3,16 @@
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+
+pub(crate) fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn require_hash(hash: &str) -> Result<()> {
+    if !valid_hash(hash) { return Err(Error::Operation("invalid CAS hash".into())); }
+    Ok(())
+}
 use crate::index::path_bounds::{remap, subtree_bounds};
 use crate::index::path_key::normalize;
 use crate::index::chunker::Chunk;

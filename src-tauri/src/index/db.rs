@@ -49,6 +49,9 @@ pub fn open(app: &AppHandle) -> Result<Connection> {
 fn run_migrations(conn: &Connection) -> Result<()> {
     let mut version: usize =
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? as usize;
+    if version > MIGRATIONS.len() {
+        return Err(Error::Operation(format!("Database schema {version} is newer than supported schema {}. Use a newer Patina.", MIGRATIONS.len())));
+    }
     while version < MIGRATIONS.len() {
         // Atomicity: the migration's DDL and the PRAGMA user_version update must
         // land in the SAME transaction. Otherwise a crash between COMMIT and the
@@ -124,4 +127,14 @@ mod metadata_identity_migration_tests {
         assert!(conn.execute("UPDATE versions SET identity_id = 999 WHERE id = 7", []).is_err());
         assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), MIGRATIONS.len() as i64);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn release01_rejects_future_schema() {
+    let conn = Connection::open_in_memory().unwrap();
+    let future = MIGRATIONS.len() as i64 + 1;
+    conn.pragma_update(None, "user_version", future).unwrap();
+    assert!(run_migrations(&conn).is_err());
+    assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), future);
 }

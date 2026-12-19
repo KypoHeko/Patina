@@ -59,18 +59,38 @@ where
     Ok(())
 }
 
-pub fn rename_entry(path: &str, new_name: &str) -> Result<String> {
-    if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
-        return Err(Error::InvalidPath(format!("invalid name: {new_name}")));
+/// Validate a single path component before joining it to a user-selected parent.
+pub fn validate_leaf(name: &str) -> Result<()> {
+    use std::path::Component;
+    let mut components = std::path::Path::new(name).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some()
+        || name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        || name.ends_with('.') || name.ends_with(' ') {
+        return Err(Error::InvalidPath(format!("invalid name: {name}")));
     }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(*prefix).is_some_and(|n| matches!(n, "1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"))) {
+        return Err(Error::InvalidPath(format!("reserved device name: {name}")));
+    }
+    Ok(())
+}
+
+pub fn rename_entry(path: &str, new_name: &str) -> Result<String> {
+    validate_leaf(new_name)?;
     let src = std::path::Path::new(path);
     let parent = src
         .parent()
         .ok_or_else(|| Error::InvalidPath(path.to_string()))?;
     let dest = parent.join(new_name);
-    if dest.exists() {
-        return Err(Error::Operation(format!("already exists: {new_name}")));
+    match std::fs::symlink_metadata(&dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e.into()),
+        Ok(_) => return Err(Error::Operation(format!("already exists: {new_name}"))),
     }
+    #[cfg(windows)]
+    crate::platform::identity::move_no_replace(path, dest.to_str().ok_or_else(|| Error::InvalidPath(new_name.into()))?)?;
+    #[cfg(not(windows))]
     std::fs::rename(src, &dest)?;
     Ok(dest.to_string_lossy().into_owned())
 }
@@ -127,4 +147,13 @@ mod safe_delete_tests {
         assert!(delete_checked(&paths, |_| Err(Error::Operation("cancelled".into()))).is_err());
         assert!(a.exists());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn release01_rejects_special_leaf_names() {
+    for name in ["", ".", "..", "C:other", "file:stream", "a/b", "a\\b", "NUL.txt", "COM¹.txt", "x.", "x ", "x\0y"] {
+        assert!(validate_leaf(name).is_err(), "accepted {name:?}");
+    }
+    assert!(validate_leaf("Документ 1.txt").is_ok());
 }

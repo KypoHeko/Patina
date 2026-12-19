@@ -196,7 +196,7 @@ fn apply_change(app: &AppHandle, content_active: bool, path: &Path) {
         }
     } else if let Ok(conn) = state.db() {
         let _ = file_index::delete_path(&conn, &pstr);
-        let _ = edges::purge(&conn, &pstr);
+        let _ = edges::purge_derived(&conn, &pstr);
         if content_active {
             let _ = content_index::delete_path(&conn, &pstr);
         }

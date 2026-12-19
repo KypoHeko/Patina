@@ -21,7 +21,7 @@ use tauri::{AppHandle, Manager};
 use rusqlite::OptionalExtension;
 
 use crate::error::{Error, Result};
-use crate::index::versions::{self, Version};
+use crate::index::versions::{self, Version, valid_hash, require_hash};
 use crate::index::chunker;
 use crate::index::version_compress;
 use crate::indexer::hasher;
@@ -83,7 +83,10 @@ fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path,
         // row. A failed insert may leave an orphan, but not a broken reference.
         let mut conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let actual_dict = match std::fs::read(&blob) {
+        let actual_dict = match std::fs::symlink_metadata(&blob).and_then(|m| {
+            if !m.is_file() { return Err(std::io::Error::other("not a regular CAS object")); }
+            std::fs::read(&blob)
+        }) {
             Ok(existing) => {
                 let preferred = tx.query_row(
                     "SELECT dict_id FROM versions WHERE hash = ?1 AND strategy = 'zstd' ORDER BY id LIMIT 1",
@@ -185,11 +188,13 @@ fn maybe_train_dict_with_dir(
 
     let mut samples = Vec::new();
     for (hash, dict_id, size) in &rows {
+        require_hash(hash)?;
         let blob = versions_dir.join(format!("{hash}.zst"));
         if !blob.exists() {
             // The blob is not materialized yet (incl. an in-flight snapshot) — skip.
             continue;
         }
+        regular_object(&blob)?;
         let compressed = std::fs::read(&blob).map_err(Error::Io)?;
         match version_compress::decompress_verified(&compressed, &dicts_dir, *dict_id, *size, hash) {
             Ok((data, _)) => {
@@ -268,37 +273,43 @@ fn verify_restore_data(data: &[u8], expected_size: i64, expected_hash: &str) -> 
     Ok(())
 }
 
-/// Restore a version: snapshot the current state, then replace the file's
-/// contents with the version's data.
+/// Restore into an absent path only. Path history is not proof of ownership.
+/// Existing files are never overwritten, even if they look like the original.
 fn do_restore(
     db: &std::sync::Mutex<rusqlite::Connection>,
     versions_dir: &Path,
     id: i64,
-) -> Result<()> {
+) -> Result<String> {
     let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
     let v = versions::get(&conn, id)?
         .ok_or_else(|| Error::Operation("version not found".into()))?;
 
-    // Distinguish an absent target from a failed snapshot of an existing file.
-    // Reject non-regular targets (including symlinks) rather than replacing them.
-    let dest = Path::new(&v.path);
-    let replace_existing = match std::fs::symlink_metadata(dest) {
-        Ok(meta) if meta.is_file() => true,
+    require_hash(&v.hash)?;
+    let original = Path::new(&v.path);
+    if !original.is_absolute() || original.file_name().is_none() {
+        return Err(Error::InvalidPath(v.path.clone()));
+    }
+    let dest = match std::fs::symlink_metadata(original) {
+        Ok(meta) if meta.is_file() => recovery_destination(original, id)?,
         Ok(_) => return Err(Error::Operation("restore target is not a regular file".into())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => original.to_path_buf(),
         Err(e) => return Err(Error::Io(e)),
     };
 
-    let mut tmp = restore_temp(dest)?;
+    let mut tmp = restore_temp(&dest)?;
     let size = u64::try_from(v.size).map_err(|_| Error::Operation("invalid version size".into()))?;
     match v.strategy.as_str() {
         "full" => {
-            let mut blob = std::fs::File::open(versions_dir.join(&v.hash))?;
+            let path = versions_dir.join(&v.hash);
+            regular_object(&path)?;
+            let mut blob = std::fs::File::open(path)?;
             copy_verified(&mut blob, &mut tmp, size, &v.hash)?;
         }
         "zstd" => {
             use std::io::Write;
-            let compressed = std::fs::read(versions_dir.join(format!("{}.zst", &v.hash)))?;
+            let path = versions_dir.join(format!("{}.zst", &v.hash));
+            regular_object(&path)?;
+            let compressed = std::fs::read(path)?;
             let dicts_dir = version_compress::dicts_dir(versions_dir);
             let (data, _) = version_compress::decompress_verified(&compressed, &dicts_dir, v.dict_id, v.size, &v.hash)?;
             verify_restore_data(&data, v.size, &v.hash)?;
@@ -311,11 +322,30 @@ fn do_restore(
         }
         _ => return Err(Error::Operation(format!("unknown strategy: {}", v.strategy))),
     }
+    // Keep DB lock through verified publication; no safety snapshot is required
+    // because recovery never replaces an existing pathname.
+    publish_temp(tmp, &dest, false)?;
     drop(conn);
-    if replace_existing {
-        do_snapshot(db, versions_dir, &v.path)?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+fn recovery_destination(original: &Path, id: i64) -> Result<std::path::PathBuf> {
+    let parent = original.parent().ok_or_else(|| Error::InvalidPath(original.display().to_string()))?;
+    // Keep the extension where it is safe and short; do not rely on the old
+    // file name length or put untrusted database labels into a path.
+    let extension = original.extension().and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    for n in 1..=10000 {
+        let mut name = format!("Patina-recovered-{id}-{n}");
+        if let Some(ext) = extension { name.push('.'); name.push_str(ext); }
+        let candidate = parent.join(name);
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {},
+        }
     }
-    publish_temp(tmp, dest, replace_existing)
+    Err(Error::Operation("No free recovery destination".into()))
 }
 
 fn copy_verified<R: std::io::Read, W: std::io::Write>(input: &mut R, output: &mut W, size: u64, hash: &str) -> Result<()> {
@@ -354,10 +384,6 @@ struct CasIssue {
     version_id: Option<i64>,
     kind: &'static str,
     detail: String,
-}
-
-fn valid_hash(hash: &str) -> bool {
-    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn regular_object(path: &Path) -> Result<()> {
@@ -708,13 +734,17 @@ mod cas_tests {
             (v.id, chunks.last().unwrap().0.clone())
         };
         std::fs::write(&src, b"current").unwrap();
-        do_restore(&db, &store, id).unwrap();
-        assert_eq!(std::fs::read(&src).unwrap(), original);
+        let recovered = do_restore(&db, &store, id).unwrap();
+        assert_eq!(std::fs::read(&recovered).unwrap(), original);
+        assert_eq!(std::fs::read(&src).unwrap(), b"current");
+        let another = do_restore(&db, &store, id).unwrap();
+        assert_ne!(another, recovered);
+        assert_eq!(std::fs::read(&another).unwrap(), original);
         std::fs::write(&src, b"keep me").unwrap();
         std::fs::write(store.join("chunks").join(last_hash), b"corrupt").unwrap();
         assert!(do_restore(&db, &store, id).is_err());
         assert_eq!(std::fs::read(&src).unwrap(), b"keep me");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[test]
@@ -727,6 +757,30 @@ mod cas_tests {
         assert!(copy_verified(&mut bytes.as_slice(), &mut std::io::sink(), 1, &hash).is_err());
         assert!(copy_verified(&mut bytes.as_slice(), &mut std::io::sink(), bytes.len() as u64 + 1, &hash).is_err());
         assert!(copy_verified(&mut bytes.as_slice(), &mut std::io::sink(), bytes.len() as u64, "bad").is_err());
+    }
+
+    #[test]
+    fn release01_recovery_does_not_replace_unrelated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("versions");
+        std::fs::create_dir(&store).unwrap();
+        let db = database();
+        let src = dir.path().join("document.txt");
+        let path = src.to_str().unwrap();
+        std::fs::write(&src, b"old content").unwrap();
+        do_snapshot(&db,&store,path).unwrap();
+        let id = versions::list_for(&db.lock().unwrap(),path).unwrap()[0].id;
+        std::fs::write(&src,b"unrelated").unwrap();
+        let recovered = do_restore(&db,&store,id).unwrap();
+        assert_ne!(Path::new(&recovered),src.as_path());
+        assert_eq!(std::fs::read(&src).unwrap(),b"unrelated");
+        assert_eq!(std::fs::read(recovered).unwrap(),b"old content");
+        std::fs::remove_file(&src).unwrap();
+        do_restore(&db,&store,id).unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(),b"old content");
+        db.lock().unwrap().execute("UPDATE versions SET hash='../outside' WHERE id=?1",[id]).unwrap();
+        assert!(do_restore(&db,&store,id).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(),b"old content");
     }
 
     #[test]
@@ -777,7 +831,7 @@ pub async fn list_versions(app: AppHandle, path: String) -> Result<Vec<Version>>
 }
 
 #[tauri::command]
-pub async fn restore_version(app: AppHandle, id: i64) -> Result<()> {
+pub async fn restore_version(app: AppHandle, id: i64) -> Result<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         do_restore(&state.db, &state.versions_dir, id)
@@ -786,8 +840,8 @@ pub async fn restore_version(app: AppHandle, id: i64) -> Result<()> {
     .map_err(|e| Error::Operation(format!("restore_version interrupted: {e}")))?
 }
 
-/// Delete a file version by id. If a blob/chunk has no more references, it is
-/// also removed from disk. The only remaining version cannot be deleted.
+/// Delete a version manifest by ID. CAS objects are retained conservatively.
+/// The only remaining version cannot be deleted.
 #[tauri::command]
 pub async fn delete_version(app: AppHandle, id: i64) -> Result<Vec<Version>> {
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<Version>> {
@@ -809,44 +863,14 @@ pub async fn delete_version(app: AppHandle, id: i64) -> Result<Vec<Version>> {
                 return Err(Error::Operation("cannot delete the only version".into()));
             }
 
-        // Collect chunk hashes BEFORE delete (it removes version_chunks).
-        let chunk_hashes: Vec<String> = if v.strategy == "chunked" {
-            versions::get_chunks(&conn, id)?
-                .into_iter()
-                .map(|(h, _)| h)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Delete the version row (and its version_chunks).
+        // A corrupt key must not turn a metadata deletion into a filesystem
+        // operation. Preserve orphaned CAS objects for explicit future recovery/GC.
+        require_hash(&v.hash)?;
+        if v.strategy == "chunked" {
+            for (hash, _) in versions::get_chunks(&conn, id)? { require_hash(&hash)?; }
+        }
         versions::delete(&conn, id)?
-                .ok_or_else(|| Error::Operation("version not found".into()))?;
-
-            let versions_dir = &state.versions_dir;
-
-            // Blob (full/zstd) — only if the hash has no more references.
-            if versions::hash_refcount(&conn, &v.hash)? == 0 {
-            match v.strategy.as_str() {
-                "full" => {
-                    let _ = std::fs::remove_file(versions_dir.join(&v.hash));
-                }
-                "zstd" => {
-                    let _ = std::fs::remove_file(versions_dir.join(format!("{}.zst", &v.hash)));
-                }
-                _ => {}
-            }
-        }
-
-        // Orphaned chunks.
-        if !chunk_hashes.is_empty() {
-            let chunks_dir = versions_dir.join("chunks");
-            for ch in &chunk_hashes {
-                if versions::chunk_refcount(&conn, ch)? == 0 {
-                    let _ = std::fs::remove_file(chunks_dir.join(ch));
-                }
-            }
-        }
+            .ok_or_else(|| Error::Operation("version not found".into()))?;
 
         // The updated list — while we still hold the same conn.
         versions::list_for(&conn, &v.path)?

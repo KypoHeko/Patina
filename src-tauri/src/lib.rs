@@ -19,11 +19,15 @@ pub use error::{Error, Result};
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let conn = index::db::open(app.handle())?;
             let data_dir = app
                 .path()
                 .app_data_dir()
                 .map_err(|e| Error::InvalidPath(e.to_string()))?;
+            std::fs::create_dir_all(&data_dir)?;
+            // Acquire before opening/migrating SQLite or touching the CAS.
+            let storage_lock = state::lock_storage(&data_dir)?;
+            let conn = index::db::open(app.handle())?;
+            app.manage(storage_lock);
             let versions_dir = data_dir.join("versions");
             let thumbs_dir = data_dir.join("thumbs");
             std::fs::create_dir_all(&versions_dir)?;

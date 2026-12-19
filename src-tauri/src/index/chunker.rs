@@ -221,10 +221,16 @@ pub fn verify_chunks(chunks_dir: &std::path::Path, chunks: &[Chunk], size: u64, 
 pub fn write_verified_chunks<W: Write>(chunks_dir: &std::path::Path, chunks: &[Chunk], size: u64, hash: &str, out: &mut W) -> Result<()> {
     let mut total = 0u64;
     let mut whole = blake3::Hasher::new();
+    crate::index::versions::require_hash(hash)?;
     for chunk in chunks {
-        let n = usize::try_from(chunk.size).ok().filter(|&n| n <= CHUNK_MAX)
+        crate::index::versions::require_hash(&chunk.hash)?;
+        let n = usize::try_from(chunk.size).ok().filter(|&n| n > 0 && n <= CHUNK_MAX)
             .ok_or_else(|| Error::Operation("invalid chunk size".into()))?;
-        let mut file = File::open(chunks_dir.join(&chunk.hash))?;
+        let path = chunks_dir.join(&chunk.hash);
+        if !std::fs::symlink_metadata(&path)?.is_file() {
+            return Err(Error::Operation("not a regular CAS chunk".into()));
+        }
+        let mut file = File::open(path)?;
         let mut data = vec![0; n];
         file.read_exact(&mut data)?;
         if file.read(&mut [0u8; 1])? != 0 || blake3::hash(&data).to_hex().as_str() != chunk.hash {

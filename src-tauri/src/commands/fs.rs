@@ -38,6 +38,38 @@ fn relink_path_metadata(conn: &Connection, old: &str, new: &str) -> Result<()> {
 
 type RegisteredMove = (i64, crate::platform::identity::NativeFileIdentity);
 
+/// No implicit merges of histories, tags or identity locations in a move.
+/// Registered descendants need an explicit subtree reconciliation, not guessing.
+fn guard_move(conn: &Connection, old: &str, new: &str) -> Result<()> {
+    use crate::index::{path_key::normalize, path_bounds::{remap, subtree_bounds}};
+    let a = normalize(old);
+    let b = normalize(new);
+    if remap(&a, &b, &a).is_some() || remap(&b, &a, &b).is_some() {
+        return Err(Error::Operation("Overlapping or equivalent move paths are not supported".into()));
+    }
+    match std::fs::symlink_metadata(new) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e.into()),
+        Ok(_) => return Err(Error::Operation("Move requires an absent destination; replacement is disabled to preserve metadata".into())),
+    }
+    let (_, prefix, upper) = subtree_bounds(&b);
+    let occupied: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM file_tags WHERE path=?1 OR (path>=?2 AND path<?3)
+         UNION ALL SELECT 1 FROM versions WHERE path=?1 OR (path>=?2 AND path<?3)
+         UNION ALL SELECT 1 FROM file_edges WHERE kind='manual' AND (src=?1 OR (src>=?2 AND src<?3) OR dst=?1 OR (dst>=?2 AND dst<?3)))",
+        rusqlite::params![b, prefix, upper], |r| r.get(0))?;
+    if occupied { return Err(Error::Operation("Destination has retained metadata; choose another location".into())); }
+    let mut stmt = conn.prepare("SELECT path FROM file_locations")?;
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let path = row?;
+        let key = normalize(&path);
+        if remap(&key, &b, &b).is_some() || (remap(&key, &a, &a).is_some() && path != old) {
+            return Err(Error::Operation("Move intersects registered locations or an alias; explicit reconciliation required".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Do not move a known identity onto an occupied destination or across volumes.
 /// Exact registry paths are deliberate; aliases and nested entries are not
 /// automatically reconciled by this top-level operation.
@@ -233,12 +265,14 @@ pub async fn move_entries(
         }
         for (src, new_path) in moves {
             let conn = state.db()?;
+            guard_move(&conn, src, &new_path)?;
             let registered = capture_registered_move(&conn,src,&new_path)?;
-            let moved = if registered.is_some() {
-                crate::platform::identity::move_no_replace(src,&new_path)
-            } else {
-                operations::move_entries(std::slice::from_ref(src), &dest_dir, overwrite)
-            };
+            // Windows native move has no replacement or copy/delete fallback.
+            // Cross-volume moves must be performed as an explicit copy, verify, then delete.
+            #[cfg(windows)]
+            let moved = { let _ = overwrite; crate::platform::identity::move_no_replace(src,&new_path) };
+            #[cfg(not(windows))]
+            let moved = { let _ = overwrite; operations::move_entries(std::slice::from_ref(src), &dest_dir, false) };
             moved.map_err(|e| Error::Operation(format!("Move stopped at {src}: {e}. Earlier entries may have moved.")))?;
             verify_move(src, &new_path).map_err(|e| Error::Operation(format!(
                 "Cannot confirm move from {src} to {new_path}: {e}. Earlier entries may have moved."
@@ -272,10 +306,9 @@ pub async fn rename_entry(app: AppHandle, path: String, new_name: String) -> Res
         let state = app.state::<AppState>();
         let conn = state.db()?;
         // Match the lower-level rename validation before constructing a target.
-        if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
-            return Err(Error::InvalidPath(format!("invalid name: {new_name}")));
-        }
+        operations::validate_leaf(&new_name)?;
         let destination = Path::new(&path).parent().ok_or_else(|| Error::InvalidPath(path.clone()))?.join(&new_name).to_string_lossy().into_owned();
+        guard_move(&conn, &path, &destination)?;
         let registered = capture_registered_move(&conn,&path,&destination)?;
         let new_path = if registered.is_some() {
             // Reject Windows path prefixes, streams, and special components.
@@ -287,6 +320,7 @@ pub async fn rename_entry(app: AppHandle, path: String, new_name: String) -> Res
         } else {
             operations::rename_entry(&path,&new_name)?
         };
+        verify_move(&path, &new_path)?;
         relink_completed_move(&conn,&path,&new_path,registered.as_ref())
             .map_err(|e| metadata_error(&path, &new_path, e))?;
         Ok(new_path)
@@ -495,9 +529,7 @@ pub async fn create_folder(parent: String, name: String) -> Result<String> {
         // rule as `rename_entry`. Without this, `name = "..\..\evil"` would
         // escape `parent` via `Path::join` and create a folder anywhere the
         // user has permission.
-        if name.is_empty() || name.contains('/') || name.contains('\\') {
-            return Err(Error::InvalidPath(format!("invalid folder name: {name}")));
-        }
+        operations::validate_leaf(&name)?;
         let base = Path::new(&parent);
         if !base.is_dir() {
             return Err(Error::NotADirectory(parent));
@@ -573,6 +605,27 @@ mod metadata_tests {
         assert_eq!(identity_tags::live_owner(&conn,new).unwrap(),Some(id));
         assert_eq!(identity_tags::list(&conn,new,&native,id).unwrap(),vec!["owned".to_string()]);
         assert_eq!(count(&conn,"SELECT count(*) FROM file_tags WHERE path=?1",new),1);
+    }
+
+    #[test]
+    fn release01_move_guard_rejects_retained_metadata_and_nested_registry() {
+        let conn = fixture();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS file_locations(path TEXT PRIMARY KEY, identity_id INTEGER)").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("source");
+        let new = dir.path().join("target");
+        std::fs::create_dir(&old).unwrap();
+        let (a,b) = (old.to_str().unwrap(),new.to_str().unwrap());
+        assert!(guard_move(&conn,a,b).is_ok());
+        conn.execute("INSERT INTO file_tags VALUES (?1,'retained')", [normalize(b)]).unwrap();
+        assert!(guard_move(&conn,a,b).is_err());
+        conn.execute("DELETE FROM file_tags WHERE tag_id='retained'", []).unwrap();
+        conn.execute("INSERT INTO file_locations(path,identity_id) VALUES (?1,1)", [old.join("child.txt").to_str().unwrap()]).unwrap();
+        assert!(guard_move(&conn,a,b).is_err());
+        conn.execute("DELETE FROM file_locations", []).unwrap();
+        std::fs::write(&new,b"keep").unwrap();
+        assert!(guard_move(&conn,a,b).is_err());
+        assert_eq!(std::fs::read(&new).unwrap(),b"keep");
     }
 
     #[test]
