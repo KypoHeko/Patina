@@ -11,8 +11,7 @@
 //! content and shared between versions, so they can only be deleted when no
 //! references to the hash remain (refcount == 0). Small zstd objects are
 //! published and verified under the DB lock before their rows are inserted.
-//! Chunked objects still use the older row-before-content protocol; crash
-//! recovery for those objects is a separate task.
+//! Chunked objects follow the same content-before-metadata protocol.
 
 
 use std::path::Path;
@@ -54,7 +53,7 @@ fn now_millis() -> i64 {
 /// - >= 15 MB: chunk splitting
 ///
 /// Small zstd objects are published before inserting their version rows.
-/// Chunked objects still insert rows before storing chunks.
+/// Chunked objects are also verified before committing their manifest.
 fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path, path: &str) -> Result<()> {
     let meta = std::fs::metadata(path).map_err(Error::Io)?;
     if !meta.is_file() {
@@ -124,41 +123,28 @@ fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path,
         // deferred bugs #5–#7 about the chunker).
         let hash = hasher::hash_file(path).map_err(Error::Io)?;
 
-        // If the state is already saved in some version — skip (short lock).
-        // has_hash_for_path, so we do not breed duplicates after a restore.
-        {
-            let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
-            if versions::has_hash_for_path(&conn, path, &hash)? {
-                return Ok(());
-            }
-        }
-
-        // Compute chunk boundaries outside the lock (reads the file as a stream).
         let chunks = chunker::chunk_file(path)?;
-
-        // C4: the version and its chunk rows are inserted BEFORE chunks are
-        // written to disk. So each chunk's refcount is non-zero by the time the
-        // chunk appears on disk, and a concurrent GC will not delete it as
-        // orphaned. The chunks themselves (potentially gigabytes) are written
-        // below, OUTSIDE the lock.
-        let new_id = {
-            let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
-            if versions::has_hash_for_path(&conn, path, &hash)? {
-                return Ok(());
+        let mut conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        chunker::store_chunks(&chunks_dir, path, &chunks)?;
+        chunker::verify_chunks(&chunks_dir, &chunks, file_size, &hash)?;
+        // If a legacy row already exists, verify its manifest too. Do not
+        // silently accept a broken safety snapshot.
+        if versions::has_hash_for_path(&tx, path, &hash)? {
+            for v in versions::list_for(&tx, path)?.into_iter().filter(|v| v.hash == hash) {
+                if v.strategy != "chunked" {
+                    return Err(Error::Operation("existing version uses another storage strategy".into()));
+                }
+                let stored: Vec<chunker::Chunk> = versions::get_chunks(&tx, v.id)?
+                    .into_iter().map(|(hash, size)| chunker::Chunk { hash, size }).collect();
+                chunker::verify_chunks(&chunks_dir, &stored, file_size, &hash)?;
             }
-            let label = versions::next_label(&conn, path)?;
-            let vid = versions::insert(&conn, path, now_millis(), file_size as i64, &hash, &label, "chunked", None)?;
-            versions::insert_chunks(&conn, vid, &chunks)?;
-            vid
-        };
-
-        // Materialize the chunks outside the lock. On error, roll back the
-        // version row (delete also removes its version_chunks).
-        if let Err(e) = chunker::store_chunks(&chunks_dir, path, &chunks) {
-            let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
-            let _ = versions::delete(&conn, new_id);
-            return Err(e);
+        } else {
+            let label = versions::next_label(&tx, path)?;
+            let id = versions::insert(&tx, path, now_millis(), file_size as i64, &hash, &label, "chunked", None)?;
+            versions::insert_chunks(&tx, id, &chunks)?;
         }
+        tx.commit()?;
     }
 
     Ok(())
@@ -293,11 +279,9 @@ fn do_restore(
     versions_dir: &Path,
     id: i64,
 ) -> Result<()> {
-    let v = {
-        let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
-        versions::get(&conn, id)?
-            .ok_or_else(|| Error::Operation("version not found".into()))?
-    };
+    let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
+    let v = versions::get(&conn, id)?
+        .ok_or_else(|| Error::Operation("version not found".into()))?;
 
     // Distinguish an absent target from a failed snapshot of an existing file.
     // Reject non-regular targets (including symlinks) rather than replacing them.
@@ -322,10 +306,7 @@ fn do_restore(
         }
         "chunked" => {
             let chunks_dir = versions_dir.join("chunks");
-            let chunk_list = {
-                let conn = db.lock().map_err(|_| Error::Operation("DB lock poisoned".into()))?;
-                versions::get_chunks(&conn, id)?
-            };
+            let chunk_list = versions::get_chunks(&conn, id)?;
             let hashes: Vec<String> = chunk_list.iter().map(|(h, _)| h.clone()).collect();
             chunker::reassemble(&chunks_dir, &hashes)?
         }
@@ -333,6 +314,7 @@ fn do_restore(
             return Err(Error::Operation(format!("unknown strategy: {}", v.strategy)));
         }
     };
+    drop(conn);
     // Reject corrupt data before taking a safety snapshot or touching the target.
     verify_restore_data(&data, v.size, &v.hash)?;
     if replace_existing {
@@ -443,6 +425,27 @@ mod cas_tests {
         assert_eq!(versions::list_for(&conn, a).unwrap()[0].dict_id, None);
         assert_eq!(versions::list_for(&conn, b).unwrap()[0].dict_id, None);
         assert_eq!(std::fs::read(&blob).unwrap(), original);
+    }
+
+    #[test]
+    fn chunk_manifest_failure_leaves_no_version_and_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("versions");
+        std::fs::create_dir(&store).unwrap();
+        let db = database();
+        let src = dir.path().join("large.bin");
+        std::fs::write(&src, vec![42u8; CHUNK_THRESHOLD as usize]).unwrap();
+        let path = src.to_str().unwrap();
+        db.lock().unwrap().execute_batch("CREATE TRIGGER reject_chunk BEFORE INSERT ON version_chunks BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(do_snapshot(&db, &store, path).is_err());
+        {
+            let conn = db.lock().unwrap();
+            assert!(versions::list_for(&conn, path).unwrap().is_empty());
+            conn.execute_batch("DROP TRIGGER reject_chunk").unwrap();
+        }
+        do_snapshot(&db, &store, path).unwrap();
+        let conn = db.lock().unwrap();
+        assert_eq!(versions::list_for(&conn, path).unwrap().len(), 1);
     }
 
     #[test]

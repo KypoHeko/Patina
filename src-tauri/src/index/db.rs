@@ -35,7 +35,7 @@ pub fn open(app: &AppHandle) -> Result<Connection> {
         "PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
-         PRAGMA synchronous = NORMAL;
+         PRAGMA synchronous = FULL;
          PRAGMA cache_size = -64000;",
     )?;
     run_migrations(&conn)?;
