@@ -68,6 +68,16 @@ fn verify_move(old: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
+/// Read-only diagnostic observation; never used to reattach metadata yet.
+#[tauri::command]
+pub async fn observe_file_identity(path: String) -> Result<crate::platform::identity::NativeFileIdentity> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::identity::observe(Path::new(&path))
+    })
+    .await
+    .map_err(|e| Error::Operation(format!("identity observation interrupted: {e}")))?
+}
+
 #[tauri::command]
 pub async fn list_dir(path: String) -> Result<Vec<FileEntry>> {
     // Directory listing is blocking I/O. Offload to spawn_blocking so we do not

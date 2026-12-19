@@ -14,6 +14,7 @@
 
 #[cfg(windows)]
 pub mod windows;
+pub mod identity;
 
 // ─── Re-export Windows functions at the platform::* level ─────────
 // On Windows the functions are implemented in windows.rs, but calling code

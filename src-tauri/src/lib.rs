@@ -33,6 +33,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::fs::list_dir,
+            commands::fs::observe_file_identity,
             commands::fs::home_dir,
             commands::fs::copy_entries,
             commands::fs::move_entries,
