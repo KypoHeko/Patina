@@ -62,30 +62,39 @@ pub fn reconcile_location(
     conn: &mut Connection, old: &str, new: &str, expected_id: i64,
     native: &NativeFileIdentity,
 ) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    reconcile_location_in_transaction(&tx, old, new, expected_id, native)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The caller owns the transaction (e.g. a move with legacy metadata).
+pub(crate) fn reconcile_location_in_transaction(
+    conn: &Connection, old: &str, new: &str, expected_id: i64,
+    native: &NativeFileIdentity,
+) -> Result<()> {
     if old.is_empty() || new.is_empty() || old == new || expected_id <= 0
         || !valid_hex(&native.volume_serial, 16) || !valid_hex(&native.file_id, 32)
     {
         return Err(Error::Operation("invalid relocation observation".into()));
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let owner: Option<i64> = tx.query_row(
+    let owner: Option<i64> = conn.query_row(
         "SELECT l.identity_id FROM file_locations l JOIN native_observations n ON n.identity_id = l.identity_id WHERE l.path = ?1 AND n.volume_serial = ?2 AND n.file_id = ?3",
         params![old, native.volume_serial, native.file_id], |r| r.get(0),
     ).optional()?;
     if owner != Some(expected_id) {
         return Err(Error::Operation("relocation identity no longer matches".into()));
     }
-    let occupied: bool = tx.query_row(
+    let occupied: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM file_locations WHERE path = ?1)", [new], |r| r.get(0),
     )?;
     if occupied {
         return Err(Error::Operation("destination already registered; reconciliation refused".into()));
     }
-    tx.execute(
+    conn.execute(
         "UPDATE file_locations SET path = ?1, last_seen = CAST(strftime('%s','now') AS INTEGER) WHERE path = ?2 AND identity_id = ?3",
         params![new, old, expected_id],
     )?;
-    tx.commit()?;
     Ok(())
 }
 

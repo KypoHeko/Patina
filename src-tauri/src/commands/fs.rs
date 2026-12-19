@@ -19,7 +19,7 @@ use crate::state::AppState;
 /// Transfer all path-bound metadata in one transaction. The filesystem is
 /// not transactional: report a metadata failure explicitly, never retry the
 /// physical move or attempt to undo it automatically.
-fn relink_all(conn: &Connection, old: &str, new: &str) -> Result<()> {
+fn relink_path_metadata(conn: &Connection, old: &str, new: &str) -> Result<()> {
     let old_key = crate::index::path_key::normalize(old);
     let new_key = crate::index::path_key::normalize(new);
     if old_key == new_key {
@@ -30,12 +30,60 @@ fn relink_all(conn: &Connection, old: &str, new: &str) -> Result<()> {
     {
         return Err(Error::Operation("Overlapping metadata subtrees; reconciliation required".into()));
     }
+    tags::relink(conn, old, new)?;
+    versions::relink(conn, old, new)?;
+    edges::relink(conn, old, new)?;
+    Ok(())
+}
+
+type RegisteredMove = (i64, crate::platform::identity::NativeFileIdentity);
+
+/// Do not move a known identity onto an occupied destination or across volumes.
+/// Exact registry paths are deliberate; aliases and nested entries are not
+/// automatically reconciled by this top-level operation.
+fn capture_registered_move(conn: &Connection, old: &str, new: &str) -> Result<Option<RegisteredMove>> {
+    use crate::index::identity_tags::{registered_owner, verified_location};
+    let Some(id) = registered_owner(conn,old)? else { return Ok(None); };
+    let native = crate::platform::identity::observe(Path::new(old))?;
+    if verified_location(conn,old,&native)? != Some(id) {
+        return Err(Error::Operation("registered source changed; reconcile first".into()));
+    }
+    if registered_owner(conn,new)?.is_some() {
+        return Err(Error::Operation("registered destination occupied; reconcile first".into()));
+    }
+    match std::fs::symlink_metadata(new) {
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e.into()),
+        Ok(_) => return Err(Error::Operation("registered move requires an absent destination".into())),
+    }
+    let parent = Path::new(new).parent().ok_or_else(|| Error::InvalidPath(new.into()))?;
+    if crate::platform::identity::observe(parent)?.volume_serial != native.volume_serial {
+        return Err(Error::Operation("registered cross-volume move requires reconciliation support".into()));
+    }
+    Ok(Some((id,native)))
+}
+
+fn relink_all(conn: &Connection, old: &str, new: &str) -> Result<()> {
+    relink_with_identity(conn,old,new,None)
+}
+
+fn relink_with_identity(conn: &Connection, old: &str, new: &str, registered: Option<&RegisteredMove>) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    tags::relink(&tx, old, new)?;
-    versions::relink(&tx, old, new)?;
-    edges::relink(&tx, old, new)?;
+    relink_path_metadata(&tx,old,new)?;
+    if let Some((id,native)) = registered {
+        verify_move(old,new)?;
+        if crate::platform::identity::observe(Path::new(new))? != *native {
+            return Err(Error::Operation("destination native identity changed; explicit reconciliation required".into()));
+        }
+        crate::index::identity_registry::reconcile_location_in_transaction(&tx,old,new,*id,native)?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+fn relink_completed_move(conn: &Connection, old: &str, new: &str, registered: Option<&RegisteredMove>) -> Result<()> {
+    if registered.is_some() { relink_with_identity(conn,old,new,registered) }
+    else { relink_all(conn,old,new) }
 }
 
 /// Keep version history and its CAS references when moving to Trash.
@@ -185,12 +233,17 @@ pub async fn move_entries(
         }
         for (src, new_path) in moves {
             let conn = state.db()?;
-            operations::move_entries(std::slice::from_ref(src), &dest_dir, overwrite)
-                .map_err(|e| Error::Operation(format!("Move stopped at {src}: {e}. Earlier entries may have moved.")))?;
+            let registered = capture_registered_move(&conn,src,&new_path)?;
+            let moved = if registered.is_some() {
+                crate::platform::identity::move_no_replace(src,&new_path)
+            } else {
+                operations::move_entries(std::slice::from_ref(src), &dest_dir, overwrite)
+            };
+            moved.map_err(|e| Error::Operation(format!("Move stopped at {src}: {e}. Earlier entries may have moved.")))?;
             verify_move(src, &new_path).map_err(|e| Error::Operation(format!(
                 "Cannot confirm move from {src} to {new_path}: {e}. Earlier entries may have moved."
             )))?;
-            relink_all(&conn, src, &new_path)
+            relink_completed_move(&conn,src,&new_path,registered.as_ref())
                 .map_err(|e| metadata_error(src, &new_path, e))?;
         }
         Ok(())
@@ -218,8 +271,23 @@ pub async fn rename_entry(app: AppHandle, path: String, new_name: String) -> Res
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let conn = state.db()?;
-        let new_path = operations::rename_entry(&path, &new_name)?;
-        relink_all(&conn, &path, &new_path)
+        // Match the lower-level rename validation before constructing a target.
+        if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
+            return Err(Error::InvalidPath(format!("invalid name: {new_name}")));
+        }
+        let destination = Path::new(&path).parent().ok_or_else(|| Error::InvalidPath(path.clone()))?.join(&new_name).to_string_lossy().into_owned();
+        let registered = capture_registered_move(&conn,&path,&destination)?;
+        let new_path = if registered.is_some() {
+            // Reject Windows path prefixes, streams, and special components.
+            if new_name.contains(':') || !matches!(Path::new(&new_name).components().next(),Some(std::path::Component::Normal(_))) {
+                return Err(Error::InvalidPath(new_name));
+            }
+            crate::platform::identity::move_no_replace(&path,&destination)?;
+            destination
+        } else {
+            operations::rename_entry(&path,&new_name)?
+        };
+        relink_completed_move(&conn,&path,&new_path,registered.as_ref())
             .map_err(|e| metadata_error(&path, &new_path, e))?;
         Ok(new_path)
     })
@@ -471,6 +539,40 @@ mod metadata_tests {
 
     fn count(conn: &Connection, sql: &str, path: &str) -> i64 {
         conn.query_row(sql, [normalize(path)], |r| r.get(0)).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registered_move_preserves_identity_and_legacy_metadata() {
+        use crate::index::{identity_registry,identity_tags};
+        let mut conn = fixture();
+        conn.execute_batch(include_str!("../index/schema/0014_file_identity.sql")).unwrap();
+        conn.execute_batch(include_str!("../index/schema/0016_identity_tags.sql")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.txt");
+        let new = dir.path().join("new.txt");
+        let (old,new) = (old.to_str().unwrap(),new.to_str().unwrap());
+        std::fs::write(old,b"source").unwrap();
+        let native = crate::platform::identity::observe(Path::new(old)).unwrap();
+        let id = identity_registry::record(&mut conn,old,&native).unwrap().identity_id.unwrap().parse::<i64>().unwrap();
+        tags::assign(&conn,old,"legacy").unwrap();
+        identity_tags::set(&mut conn,old,&native,id,"owned",true).unwrap();
+        std::fs::write(new,b"occupied").unwrap();
+        assert!(capture_registered_move(&conn,old,new).is_err());
+        assert!(crate::platform::identity::move_no_replace(old,new).is_err());
+        assert_eq!(std::fs::read(new).unwrap(),b"occupied");
+        std::fs::remove_file(new).unwrap();
+        let captured = capture_registered_move(&conn,old,new).unwrap().unwrap();
+        crate::platform::identity::move_no_replace(old,new).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_location BEFORE UPDATE ON file_locations BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        assert!(relink_completed_move(&conn,old,new,Some(&captured)).is_err());
+        assert_eq!(count(&conn,"SELECT count(*) FROM file_tags WHERE path=?1",old),1);
+        assert_eq!(identity_tags::registered_owner(&conn,old).unwrap(),Some(id));
+        conn.execute_batch("DROP TRIGGER reject_location").unwrap();
+        relink_completed_move(&conn,old,new,Some(&captured)).unwrap();
+        assert_eq!(identity_tags::live_owner(&conn,new).unwrap(),Some(id));
+        assert_eq!(identity_tags::list(&conn,new,&native,id).unwrap(),vec!["owned".to_string()]);
+        assert_eq!(count(&conn,"SELECT count(*) FROM file_tags WHERE path=?1",new),1);
     }
 
     #[test]
