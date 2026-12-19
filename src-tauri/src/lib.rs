@@ -59,6 +59,7 @@ pub fn run() {
             commands::versions::list_versions,
             commands::versions::restore_version,
             commands::versions::delete_version,
+            commands::versions::audit_version_store,
             commands::relationships::add_relationship,
             commands::relationships::remove_relationship,
             commands::relationships::file_graph,

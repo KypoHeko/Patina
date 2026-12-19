@@ -336,6 +336,171 @@ fn copy_verified<R: std::io::Read, W: std::io::Write>(input: &mut R, output: &mu
     Ok(())
 }
 
+/// Read-only audit. No object is deleted or metadata rewritten, even when
+/// corruption is detected. Hold the same DB mutex as snapshot/restore/GC.
+#[derive(serde::Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CasAudit {
+    checked_versions: usize,
+    valid_versions: usize,
+    issues: Vec<CasIssue>,
+    unreferenced_objects: Vec<String>,
+    unclassified_entries: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CasIssue {
+    version_id: Option<i64>,
+    kind: &'static str,
+    detail: String,
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn regular_object(path: &Path) -> Result<()> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(Error::Operation(format!("not a regular CAS object: {}", path.display())));
+    }
+    Ok(())
+}
+
+fn audit_cas(conn: &rusqlite::Connection, store: &Path) -> Result<CasAudit> {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    for dir in [store.to_path_buf(), store.join("chunks"), store.join("dicts")] {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {},
+            Err(e) if dir != store && e.kind() == std::io::ErrorKind::NotFound => {},
+            Ok(_) => return Err(Error::Operation(format!("invalid CAS directory: {}", dir.display()))),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut report = CasAudit::default();
+    let mut expected = HashSet::<PathBuf>::new();
+    let mut stmt = conn.prepare("SELECT id FROM versions ORDER BY id")?;
+    let ids = stmt.query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Include all manifest references, even malformed/orphaned rows, so an
+    // object mentioned by a damaged manifest is not called unreferenced.
+    let mut stmt = conn.prepare("SELECT DISTINCT chunk_hash FROM version_chunks")?;
+    for hash in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let hash = hash?;
+        if valid_hash(&hash) { expected.insert(store.join("chunks").join(hash)); }
+    }
+    let orphan_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM version_chunks c LEFT JOIN versions v ON v.id = c.version_id WHERE v.id IS NULL",
+        [], |r| r.get(0))?;
+    if orphan_rows != 0 {
+        report.issues.push(CasIssue { version_id: None, kind: "orphan_manifest_rows", detail: orphan_rows.to_string() });
+    }
+    for id in ids {
+        let v = versions::get(conn, id)?.ok_or_else(|| Error::Operation("version disappeared during audit".into()))?;
+        report.checked_versions += 1;
+        if valid_hash(&v.hash) {
+            match v.strategy.as_str() {
+                "full" => { expected.insert(store.join(&v.hash)); }
+                "zstd" => { expected.insert(store.join(format!("{}.zst", v.hash))); }
+                _ => {}
+            }
+        }
+        let result: Result<Option<i64>> = (|| {
+            if !valid_hash(&v.hash) { return Err(Error::Operation("invalid version hash".into())); }
+            let size = u64::try_from(v.size).map_err(|_| Error::Operation("invalid version size".into()))?;
+            match v.strategy.as_str() {
+                "full" => {
+                    let path = store.join(&v.hash);
+                    regular_object(&path)?;
+                    copy_verified(&mut std::fs::File::open(path)?, &mut std::io::sink(), size, &v.hash)?;
+                }
+                "zstd" => {
+                    let path = store.join(format!("{}.zst", v.hash));
+                    regular_object(&path)?;
+                    // Current writer only uses zstd below CHUNK_THRESHOLD.
+                    // Avoid allocating unbounded memory for corrupt metadata.
+                    if size >= CHUNK_THRESHOLD || std::fs::metadata(&path)?.len() > 2 * CHUNK_THRESHOLD {
+                        return Err(Error::Operation("zstd object exceeds audit size limit".into()));
+                    }
+                    let (_, actual) = version_compress::decompress_verified(&std::fs::read(path)?,
+                        &version_compress::dicts_dir(store), v.dict_id, v.size, &v.hash)?;
+                    return Ok(actual);
+                }
+                "chunked" => {
+                    let mut stmt = conn.prepare("SELECT chunk_order, chunk_hash, chunk_size FROM version_chunks WHERE version_id = ?1 ORDER BY chunk_order")?;
+                    let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+                    let mut chunks = Vec::new();
+                    for row in rows {
+                        let (order, hash, size) = row?;
+                        if order != chunks.len() as i64 || !valid_hash(&hash) || size <= 0 {
+                            return Err(Error::Operation("invalid chunk manifest".into()));
+                        }
+                        regular_object(&store.join("chunks").join(&hash))?;
+                        chunks.push(chunker::Chunk { hash, size });
+                    }
+                    if chunks.is_empty() { return Err(Error::Operation("empty chunk manifest".into())); }
+                    chunker::write_verified_chunks(&store.join("chunks"), &chunks, size, &v.hash, &mut std::io::sink())?;
+                }
+                _ => return Err(Error::Operation("unknown version strategy".into())),
+            }
+            Ok(v.dict_id)
+        })();
+        match result {
+            Ok(actual) => {
+                report.valid_versions += 1;
+                if actual != v.dict_id {
+                    report.issues.push(CasIssue { version_id: Some(id), kind: "dictionary_mismatch",
+                        detail: format!("recorded {:?}, verified {:?}", v.dict_id, actual) });
+                }
+            }
+            Err(e) => {
+                let kind = match &e {
+                    Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound => "missing_object",
+                    _ => "verification_failed",
+                };
+                report.issues.push(CasIssue { version_id: Some(id), kind, detail: e.to_string() });
+            }
+        }
+    }
+    // Only classify canonical blob/chunk names. Dictionaries are deliberately
+    // excluded: even an unregistered dictionary can decode a historical blob.
+    for (dir, root) in [(store.to_path_buf(), true), (store.join("chunks"), false)] {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {},
+            Err(e) if !root && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(_) => return Err(Error::Operation("CAS directory is not a directory".into())),
+            Err(e) => return Err(e.into()),
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if root && (name == "chunks" || name == "dicts") { continue; }
+            let canonical = valid_hash(&name) || (root && name.strip_suffix(".zst").is_some_and(valid_hash));
+            if canonical && entry.file_type()?.is_file() {
+                if !expected.contains(&entry.path()) {
+                    report.unreferenced_objects.push(entry.path().display().to_string());
+                }
+            } else {
+                report.unclassified_entries.push(entry.path().display().to_string());
+            }
+        }
+    }
+    report.unreferenced_objects.sort();
+    report.unclassified_entries.sort();
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn audit_version_store(app: AppHandle) -> Result<CasAudit> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let conn = state.db()?;
+        audit_cas(&conn, &state.versions_dir)
+    }).await.map_err(|e| Error::Operation(format!("audit_version_store interrupted: {e}")))?
+}
+
 #[cfg(test)]
 mod restore_tests {
     use super::*;
@@ -408,6 +573,69 @@ mod cas_tests {
     fn samples() -> Vec<Vec<u8>> {
         (0..64).map(|i| format!("Sample document #{i}: common text pattern, shared words {i}. ")
             .repeat(100).into_bytes()).collect()
+    }
+
+    #[test]
+    fn audit_reports_missing_corrupt_and_unreferenced_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path();
+        let db = database();
+        let conn = db.lock().unwrap();
+        let good = blake3::hash(b"good").to_hex().to_string();
+        let bad = blake3::hash(b"bad").to_hex().to_string();
+        let missing = blake3::hash(b"missing").to_hex().to_string();
+        let orphan = blake3::hash(b"orphan").to_hex().to_string();
+        std::fs::write(store.join(&good), b"good").unwrap();
+        std::fs::write(store.join(&bad), b"xxx").unwrap();
+        std::fs::write(store.join(&orphan), b"orphan").unwrap();
+        for (path, hash, size) in [("a", &good, 4), ("b", &bad, 3), ("c", &missing, 7)] {
+            versions::insert(&conn, path, 1, size, hash, "v1", "full", None).unwrap();
+        }
+        let report = audit_cas(&conn, store).unwrap();
+        assert_eq!(report.checked_versions, 3);
+        assert_eq!(report.valid_versions, 1);
+        assert_eq!(report.issues.len(), 2);
+        assert!(report.issues.iter().any(|i| i.kind == "missing_object"));
+        assert_eq!(report.unreferenced_objects, vec![store.join(&orphan).display().to_string()]);
+        assert_eq!(std::fs::read(store.join(&bad)).unwrap(), b"xxx");
+        assert!(store.join(&orphan).exists());
+        assert_eq!(versions::count_for(&conn, "b").unwrap(), 1);
+    }
+
+    #[test]
+    fn audit_reports_dictionary_mismatch_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database();
+        let src = dir.path().join("source.txt");
+        let store = dir.path().join("versions");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(&src, b"plain payload").unwrap();
+        do_snapshot(&db, &store, src.to_str().unwrap()).unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute("UPDATE versions SET dict_id = 99", []).unwrap();
+        let report = audit_cas(&conn, &store).unwrap();
+        assert_eq!(report.valid_versions, 1);
+        assert_eq!(report.issues[0].kind, "dictionary_mismatch");
+        assert_eq!(versions::list_for(&conn, src.to_str().unwrap()).unwrap()[0].dict_id, Some(99));
+    }
+
+    #[test]
+    fn audit_rejects_invalid_manifest_and_preserves_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database();
+        let conn = db.lock().unwrap();
+        let hash = blake3::hash(b"abc").to_hex().to_string();
+        let chunks = dir.path().join("chunks");
+        std::fs::create_dir(&chunks).unwrap();
+        std::fs::write(chunks.join(&hash), b"abc").unwrap();
+        let id = versions::insert(&conn, "a", 1, 3, &hash, "v1", "chunked", None).unwrap();
+        versions::insert_chunks(&conn, id, &[chunker::Chunk { hash: hash.clone(), size: 3 }]).unwrap();
+        assert_eq!(audit_cas(&conn, dir.path()).unwrap().valid_versions, 1);
+        conn.execute("UPDATE version_chunks SET chunk_order = 2", []).unwrap();
+        let report = audit_cas(&conn, dir.path()).unwrap();
+        assert_eq!(report.valid_versions, 0);
+        assert_eq!(report.issues.len(), 1);
+        assert!(report.unreferenced_objects.is_empty());
     }
 
     #[test]
