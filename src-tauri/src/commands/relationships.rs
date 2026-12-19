@@ -188,3 +188,26 @@ pub async fn hash_graph_files(app: AppHandle, paths: Vec<String>) -> Result<Vec<
     .await
     .map_err(|e| Error::Operation(format!("hash_graph_files interrupted: {e}")))?
 }
+
+#[tauri::command]
+pub async fn set_identity_relationship(app: AppHandle, a: String, b: String, a_id: String, b_id: String, present: bool) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let parse = |s: &str| s.parse::<i64>().map_err(|_| Error::Operation("invalid identity ID".into()));
+        let state = app.state::<AppState>();
+        let mut conn = state.db()?;
+        let na = crate::platform::identity::observe(std::path::Path::new(&a))?;
+        let nb = crate::platform::identity::observe(std::path::Path::new(&b))?;
+        crate::index::identity_edges::set(&mut conn, (&a, &na, parse(&a_id)?), (&b, &nb, parse(&b_id)?), present)
+    }).await.map_err(|e| Error::Operation(format!("identity relationship interrupted: {e}")))?
+}
+
+#[tauri::command]
+pub async fn list_identity_relationships(app: AppHandle, path: String, expected_identity_id: String) -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = expected_identity_id.parse::<i64>().map_err(|_| Error::Operation("invalid identity ID".into()))?;
+        let state = app.state::<AppState>();
+        let conn = state.db_read()?;
+        let native = crate::platform::identity::observe(std::path::Path::new(&path))?;
+        crate::index::identity_edges::list(&conn, &path, &native, id)
+    }).await.map_err(|e| Error::Operation(format!("identity relationship listing interrupted: {e}")))?
+}

@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema/0014_file_identity.sql"),
     include_str!("schema/0015_metadata_identity.sql"),
     include_str!("schema/0016_identity_tags.sql"),
+    include_str!("schema/0017_identity_edges.sql"),
 ];
 
 pub fn open(app: &AppHandle) -> Result<Connection> {

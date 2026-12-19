@@ -18,3 +18,5 @@ pub mod text_detect;
 pub mod usn_position;
 pub mod version_compress;
 pub mod versions;
+
+pub mod identity_edges;

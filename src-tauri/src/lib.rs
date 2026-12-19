@@ -70,6 +70,8 @@ pub fn run() {
             commands::versions::delete_version,
             commands::versions::audit_version_store,
             commands::relationships::add_relationship,
+            commands::relationships::set_identity_relationship,
+            commands::relationships::list_identity_relationships,
             commands::relationships::remove_relationship,
             commands::relationships::file_graph,
             commands::relationships::hash_graph_files,
