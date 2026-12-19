@@ -39,3 +39,4 @@ export function searchFiles(root, query, limit = 20000) {
 export function createFolder(parent, name) {
   return invoke('create_folder', { parent, name });
 }
+export function readGraphIgnore(root) { return invoke('read_graph_ignore', { root }); }

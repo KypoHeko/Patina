@@ -89,10 +89,8 @@ export const DndMixin = {
       this.bus.emit('confirm:open', {
         title: t('panel.conflictTitle'),
         message: t('panel.conflictMsg', { n: conflicts.length }),
-        confirmLabel: t('panel.overwrite'),
-        altLabel: t('panel.skip'),
-        onConfirm: () => this.doTransfer(filtered, destDir, copy, true),
-        onAlt: () => {
+        confirmLabel: t('panel.skip'),
+        onConfirm: () => {
           const rest = filtered.filter((p) => !conflictSet.has(folderName(p)));
           this.doTransfer(rest, destDir, copy, false);
         },

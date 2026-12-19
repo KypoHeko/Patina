@@ -1,7 +1,6 @@
 import { Component } from '../core/component.js';
 import { escapeHtml } from '../core/dom.js';
 import { readPreview } from '../api/fs.js';
-import { assetUrl } from '../api/invoke.js';
 import { snapshotVersion, listVersions, restoreVersion, deleteVersion } from '../api/versions.js';
 import { tagsForPaths } from '../api/tags.js';
 import { TAGS } from '../config/tags.js';
@@ -23,6 +22,7 @@ import { t, tagLabel } from '../lib/i18n.js';
 export class PreviewPanel extends Component {
   init() {
     this._open = false;
+    this._loadSeq = 0;
     this._path = null;
     this._preview = null;   // readPreview data
     this._versions = [];    // list of versions
@@ -66,6 +66,7 @@ export class PreviewPanel extends Component {
   }
 
   close() {
+    ++this._loadSeq;
     this._open = false;
     document.getElementById('preview-btn')?.classList.remove('is-on');
     this._path = null;
@@ -86,6 +87,7 @@ export class PreviewPanel extends Component {
   async maybeLoad() {
     const path = this.selectedPath();
     if (path === this._path) return;
+    const seq = ++this._loadSeq;
     this._path = path;
     this._preview = null;
     this._versions = [];
@@ -104,7 +106,7 @@ export class PreviewPanel extends Component {
         listVersions(path).catch(() => []),
         tagsForPaths([path]).catch(() => ({})),
       ]);
-      if (this._path !== path) return; // selection changed
+      if (this._path !== path || seq !== this._loadSeq || !this._open) return; // selection changed
       this._preview = preview;
       this._versions = versions || [];
       this._tags = (tagMap && tagMap[path]) || [];
@@ -115,8 +117,8 @@ export class PreviewPanel extends Component {
       this._currentVerId = this._versions[0]?.id || null;
       this.renderFrame();
     } catch (err) {
-      if (this._path !== path) return;
-      this._preview = null;
+      if (this._path !== path || seq !== this._loadSeq || !this._open) return;
+      this._preview = { kind: "none", name: path };
       this._versions = [];
       this._tags = [];
       this._currentVerId = null;
@@ -138,6 +140,7 @@ export class PreviewPanel extends Component {
     async refreshPreview() {
       if (!this._path) return;
       const path = this._path;
+      const seq = ++this._loadSeq;
       // Preserve selectedVer — the user may have selected a version row.
       const savedSel = this._selectedVer;
       try {
@@ -146,7 +149,7 @@ export class PreviewPanel extends Component {
           listVersions(path).catch(() => []),
           tagsForPaths([path]).catch(() => ({})),
         ]);
-        if (this._path !== path) return; // selection changed while the request was in flight
+        if (this._path !== path || seq !== this._loadSeq || !this._open) return; // selection changed while the request was in flight
         this._preview = preview;
         this._versions = versions || [];
         this._tags = (tagMap && tagMap[path]) || [];
@@ -159,7 +162,7 @@ export class PreviewPanel extends Component {
         }
         this.renderFrame();
       } catch {
-        if (this._path !== path) return;
+        if (this._path !== path || seq !== this._loadSeq || !this._open) return;
         // Re-read failed — keep the previous state so the user does not see an
         // empty panel because of a transient error.
       }
@@ -210,10 +213,13 @@ export class PreviewPanel extends Component {
 
   async doSnapshot() {
     if (!this._path || this._snapBusy) return;
+    const path = this._path;
     this._snapBusy = true;
     this.renderFrame();
     try {
-      this._versions = (await snapshotVersion(this._path)) || [];
+      const versions = (await snapshotVersion(path)) || [];
+      if (this._path !== path) return;
+      this._versions = versions;
       // The new snapshot becomes the "current" version — the file did not change,
       // we just saved its state.
       this._currentVerId = this._versions[0]?.id || null;
@@ -225,9 +231,10 @@ export class PreviewPanel extends Component {
       await this.refreshPreview();
     } catch (err) {
       this.bus.emit('shortcut:hint', { text: err.message || t('pv.snapshotError'), type: 'error' });
+    } finally {
+      this._snapBusy = false;
+      this.renderFrame();
     }
-    this._snapBusy = false;
-    this.renderFrame();
   }
 
   async doRestore(id) {
@@ -243,8 +250,11 @@ export class PreviewPanel extends Component {
   }
 
   async doDelete(id) {
+    const path = this._path;
     try {
-      this._versions = (await deleteVersion(id)) || [];
+      const versions = (await deleteVersion(id)) || [];
+      if (this._path !== path) return;
+      this._versions = versions;
       this.bus.emit('shortcut:hint', t('pv.versionDeleted'));
       this._selectedVer = null;
       // If the "current" version was deleted — reset to the newest of the remaining ones.
@@ -259,13 +269,17 @@ export class PreviewPanel extends Component {
 
   async refreshVersions() {
     if (!this._path) return;
+    const path = this._path;
+    const seq = this._loadSeq;
     try {
-      this._versions = (await listVersions(this._path)) || [];
+      const versions = (await listVersions(path)) || [];
+      if (this._path !== path || seq !== this._loadSeq) return;
+      this._versions = versions;
       // If _currentVerId is no longer in the list (deleted?) — reset to the newest.
       if (this._currentVerId && !this._versions.some(v => v.id === this._currentVerId)) {
         this._currentVerId = this._versions[0]?.id || null;
       }
-    } catch { this._versions = []; }
+    } catch { if (this._path !== path || seq !== this._loadSeq) return; this._versions = []; }
     this.renderFrame();
   }
   
@@ -274,10 +288,13 @@ export class PreviewPanel extends Component {
         this._tags = [];
         return;
       }
+      const path = this._path;
+      const seq = this._loadSeq;
       try {
-        const map = await tagsForPaths([this._path]);
-        this._tags = (map && map[this._path]) || [];
-      } catch { this._tags = []; }
+        const map = await tagsForPaths([path]);
+        if (this._path !== path || seq !== this._loadSeq) return;
+        this._tags = (map && map[path]) || [];
+      } catch { if (this._path !== path || seq !== this._loadSeq) return; this._tags = []; }
       this.renderFrame();
     }
 
@@ -318,9 +335,8 @@ export class PreviewPanel extends Component {
     } else if (!p) {
       previewHtml = `<div class="pv__msg">${escapeHtml(t('common.loading'))}</div>`;
     } else if (p.kind === 'image') {
-          // Prefer the cached thumbnail via the asset protocol (streamed by the web
-          // engine, no base64 over IPC). SVG and any fallback still arrive inline.
-          const src = p.thumbPath ? assetUrl(p.thumbPath) : (p.dataUrl || '');
+          // Only backend-generated raster data URLs are accepted.
+          const src = /^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(p.dataUrl || '') ? p.dataUrl : '';
       previewHtml = `<div class="pv__imgwrap"><img class="pv__img" src="${escapeHtml(src)}" alt=""></div>`;
     } else if (p.kind === 'text') {
       previewHtml = `<pre class="pv__text">${escapeHtml(p.text || '')}</pre>`;

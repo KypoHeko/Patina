@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readPreview } from '../api/fs.js';
 import { PreviewPanel } from '../components/preview-panel.js';
 import { createStore } from '../core/store.js';
 import { createEventBus } from '../core/event-bus.js';
@@ -29,24 +30,40 @@ function makePanel() {
 }
 
 describe('PreviewPanel — image source', () => {
-  it('loads the cached thumbnail via the asset protocol (no base64)', () => {
+  it('uses bounded JPEG data instead of a local asset URL', () => {
     const panel = makePanel();
     panel._path = '/pics/p.png';
-    panel._preview = { kind: 'image', name: 'p.png', thumbPath: '/cache/abc.jpg', dataUrl: null, size: 1, modified: 1, created: 1 };
+    panel._preview = { kind: 'image', name: 'p.png', thumbPath: '/cache/abc.jpg', dataUrl: 'data:image/jpeg;base64,XYZ=', size: 1, modified: 1, created: 1 };
     panel.renderFrame();
 
     const img = panel.mount.querySelector('.pv__img');
     expect(img).toBeTruthy();
-    expect(img.getAttribute('src')).toBe('asset://localhost/' + encodeURIComponent('/cache/abc.jpg'));
+    expect(img.getAttribute('src')).toBe('data:image/jpeg;base64,XYZ=');
   });
 
-  it('falls back to a data URL when there is no thumbnail (e.g. SVG)', () => {
+  it('rejects SVG data URLs', () => {
     const panel = makePanel();
     panel._path = '/pics/v.svg';
     panel._preview = { kind: 'image', name: 'v.svg', thumbPath: null, dataUrl: 'data:image/svg+xml;base64,XYZ', size: 1, modified: 1, created: 1 };
     panel.renderFrame();
 
     const img = panel.mount.querySelector('.pv__img');
-    expect(img.getAttribute('src')).toBe('data:image/svg+xml;base64,XYZ');
+    expect(img.getAttribute('src')).toBe('');
+  });
+});
+
+
+describe('PreviewPanel — request ordering', () => {
+  it('does not replace a newer preview with a late same-path response', async () => {
+    const panel = makePanel();
+    panel._path = '/pics/p.png';
+    let finishOld;
+    readPreview.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }));
+    readPreview.mockResolvedValueOnce({ kind: 'text', name: 'new', text: 'new' });
+    const old = panel.refreshPreview();
+    await panel.refreshPreview();
+    finishOld({ kind: 'text', name: 'old', text: 'old' });
+    await old;
+    expect(panel._preview.text).toBe('new');
   });
 });

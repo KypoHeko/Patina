@@ -18,8 +18,8 @@ use crate::state::AppState;
 pub async fn add_relationship(app: AppHandle, a: String, b: String) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let conn = state.db()?;
-        edges::add_manual(&conn, &a, &b)
+        let mut conn = state.db()?;
+        change_manual(&mut conn, &a, &b, true, crate::index::identity_tags::live_owner)
     })
     .await
     .map_err(|e| Error::Operation(format!("add_relationship interrupted: {e}")))?
@@ -29,11 +29,58 @@ pub async fn add_relationship(app: AppHandle, a: String, b: String) -> Result<()
 pub async fn remove_relationship(app: AppHandle, a: String, b: String) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let conn = state.db()?;
-        edges::remove_manual(&conn, &a, &b)
+        let mut conn = state.db()?;
+        change_manual(&mut conn, &a, &b, false, crate::index::identity_tags::live_owner)
     })
     .await
     .map_err(|e| Error::Operation(format!("remove_relationship interrupted: {e}")))?
+}
+
+/// Keep the visible graph and its ordinary edit commands consistent.
+fn change_manual<F>(conn: &mut Connection, a: &str, b: &str, present: bool, mut live: F) -> Result<()>
+where F: FnMut(&Connection, &str) -> Result<Option<i64>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if normalize(a) == normalize(b) { return Err(Error::Operation("self or ambiguous relationship".into())); }
+    let mut ids = Vec::new();
+    for path in [a, b] {
+        let registered = crate::index::identity_tags::registered_owner(&tx, path)?;
+        let observed = live(&tx, path)?;
+        if registered.is_some() && registered != observed {
+            return Err(Error::Operation("registered relationship endpoint changed; reconcile first".into()));
+        }
+        ids.push(observed);
+    }
+    if let (Some(a_id), Some(b_id)) = (ids[0], ids[1]) {
+        if a_id == b_id { return Err(Error::Operation("self relationship".into())); }
+        let pair = (a_id.min(b_id), a_id.max(b_id));
+        if present {
+            tx.execute("INSERT OR IGNORE INTO identity_edges(a,b) VALUES (?1,?2)", pair)?;
+        } else {
+            tx.execute("DELETE FROM identity_edges WHERE a=?1 AND b=?2", pair)?;
+            edges::remove_manual(&tx, a, b)?;
+        }
+    } else if present { edges::add_manual(&tx, a, b)?; }
+    else { edges::remove_manual(&tx, a, b)?; }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn release03_visible_relationship_removal_clears_both_models() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(include_str!("../index/schema/0004_relationships.sql")).unwrap();
+    conn.execute_batch(include_str!("../index/schema/0006_file_edges.sql")).unwrap();
+    conn.execute_batch(include_str!("../index/schema/0014_file_identity.sql")).unwrap();
+    conn.execute_batch(include_str!("../index/schema/0017_identity_edges.sql")).unwrap();
+    conn.execute_batch("INSERT INTO file_identities(id,created_at) VALUES (1,0),(2,0); INSERT INTO file_locations(path,identity_id,last_seen) VALUES ('a',1,0),('b',2,0);").unwrap();
+    let live = |_: &Connection, path: &str| Ok(Some(if path == "a" { 1 } else { 2 }));
+    change_manual(&mut conn, "a", "b", true, live).unwrap();
+    edges::add_manual(&conn, "a", "b").unwrap();
+    change_manual(&mut conn, "a", "b", false, live).unwrap();
+    for table in ["identity_edges", "file_edges"] {
+        assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
 }
 
 #[derive(Serialize)]

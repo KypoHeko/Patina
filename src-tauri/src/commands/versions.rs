@@ -809,6 +809,8 @@ mod cas_tests {
 pub async fn snapshot_version(app: AppHandle, path: String) -> Result<Vec<Version>> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let _guard = crate::fs::guard::mutation_lock()?;
+        crate::fs::guard::check(&crate::fs::guard::storage_root(&state)?, Path::new(&path))?;
         do_snapshot(&state.db, &state.versions_dir, &path)?;
         // Train/retrain the dictionary (for the zstd strategy)
         let _ = maybe_train_dict_with_dir(&state.db, &state.versions_dir);
@@ -834,6 +836,12 @@ pub async fn list_versions(app: AppHandle, path: String) -> Result<Vec<Version>>
 pub async fn restore_version(app: AppHandle, id: i64) -> Result<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let _guard = crate::fs::guard::mutation_lock()?;
+        {
+            let conn = state.db()?;
+            let version = versions::get(&conn, id)?.ok_or_else(|| Error::Operation("version not found".into()))?;
+            crate::fs::guard::check(&crate::fs::guard::storage_root(&state)?, Path::new(&version.path))?;
+        }
         do_restore(&state.db, &state.versions_dir, id)
     })
     .await

@@ -230,9 +230,32 @@ pub fn home_dir(app: AppHandle) -> Result<String> {
 }
 
 #[tauri::command]
-pub async fn copy_entries(sources: Vec<String>, dest_dir: String, overwrite: bool) -> Result<()> {
+pub async fn copy_entries(app: AppHandle, sources: Vec<String>, dest_dir: String, overwrite: bool) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
-        operations::copy_entries(&sources, &dest_dir, overwrite)
+        let state = app.state::<AppState>();
+        let _guard = crate::fs::guard::mutation_lock()?;
+        let storage = crate::fs::guard::storage_root(&state)?;
+        let mut destinations = std::collections::HashSet::new();
+        for source in &sources {
+            let source = Path::new(source);
+            crate::fs::guard::check(&storage, source)?;
+            let name = source.file_name().ok_or_else(|| Error::InvalidPath(source.display().to_string()))?;
+            crate::fs::guard::check(&storage, &Path::new(&dest_dir).join(name))?;
+            let target = Path::new(&dest_dir).join(name);
+            let parent = Path::new(&dest_dir).canonicalize()?;
+            if crate::fs::guard::overlaps(source, &parent.join(name))? || !destinations.insert(crate::index::path_key::normalize(&target.to_string_lossy())) {
+                return Err(Error::Operation("overlapping or duplicate copy destination".into()));
+            }
+            crate::fs::guard::check_copy_tree(source)?;
+        }
+        // Existing destination trees can contain junctions or hard links.
+        // Do not merge or overwrite them in this release.
+        let _ = overwrite;
+        for source in &sources {
+            let name = Path::new(source).file_name().ok_or_else(|| Error::InvalidPath(source.clone()))?;
+            crate::fs::guard::require_absent(&Path::new(&dest_dir).join(name))?;
+        }
+        operations::copy_entries(&sources, &dest_dir, false)
     })
     .await
     .map_err(|e| Error::Operation(format!("copy_entries interrupted: {e}")))?
@@ -247,6 +270,8 @@ pub async fn move_entries(
 ) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let _guard = crate::fs::guard::mutation_lock()?;
+        let storage = crate::fs::guard::storage_root(&state)?;
         // Preflight names before making any change. Acquire the DB before each
         // physical operation so a poisoned lock cannot strand a new move.
         let mut moves = Vec::new();
@@ -261,6 +286,8 @@ pub async fn move_entries(
             if !destinations.insert(crate::index::path_key::normalize(&new_path)) {
                 return Err(Error::Operation(format!("Multiple sources target the same path: {new_path}")));
             }
+            crate::fs::guard::check(&storage, Path::new(src))?;
+            crate::fs::guard::check(&storage, Path::new(&new_path))?;
             moves.push((src, new_path));
         }
         for (src, new_path) in moves {
@@ -290,6 +317,9 @@ pub async fn move_entries(
 pub async fn delete_entries(app: AppHandle, paths: Vec<String>) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let _guard = crate::fs::guard::mutation_lock()?;
+        let storage = crate::fs::guard::storage_root(&state)?;
+        for path in &paths { crate::fs::guard::check(&storage, Path::new(path))?; }
         let conn = state.db()?;
         operations::delete_entries(&paths)?;
         purge_deleted_metadata(&conn, &paths).map_err(|e| Error::Operation(format!(
@@ -304,10 +334,14 @@ pub async fn delete_entries(app: AppHandle, paths: Vec<String>) -> Result<()> {
 pub async fn rename_entry(app: AppHandle, path: String, new_name: String) -> Result<String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let _guard = crate::fs::guard::mutation_lock()?;
+        let storage = crate::fs::guard::storage_root(&state)?;
         let conn = state.db()?;
         // Match the lower-level rename validation before constructing a target.
         operations::validate_leaf(&new_name)?;
         let destination = Path::new(&path).parent().ok_or_else(|| Error::InvalidPath(path.clone()))?.join(&new_name).to_string_lossy().into_owned();
+        crate::fs::guard::check(&storage, Path::new(&path))?;
+        crate::fs::guard::check(&storage, Path::new(&destination))?;
         guard_move(&conn, &path, &destination)?;
         let registered = capture_registered_move(&conn,&path,&destination)?;
         let new_path = if registered.is_some() {
@@ -354,8 +388,7 @@ pub struct Preview {
     name: String,
     text: Option<String>,
     data_url: Option<String>,
-    /// Absolute path to a cached thumbnail, served to the webview via the asset
-    /// protocol (avoids base64 + a large IPC payload). None for non-images.
+    /// Reserved compatibility field. RELEASE-03 always returns None.
     thumb_path: Option<String>,
     /// File size in bytes
     size: u64,
@@ -423,61 +456,38 @@ fn build_preview(thumbs_dir: &Path, path: &str) -> Result<Preview> {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let meta = std::fs::metadata(path)?;
-    if meta.is_dir() {
+    if !meta.is_file() {
         return Ok(none_preview(name, &meta));
     }
 
-    // SVG is a vector — inline it as-is (no rasterization).
+    // Do not render untrusted SVG in the WebView for this release.
     if ext == "svg" {
-        let bytes = std::fs::read(path)?;
-        let (modified, created) = file_times(&meta);
-        return Ok(Preview {
-            kind: "image".into(),
-            name,
-            text: None,
-            data_url: Some(format!("data:image/svg+xml;base64,{}", b64(&bytes))),
-            thumb_path: None,
-            size: meta.len(),
-            modified,
-            created,
-        });
+        return Ok(none_preview(name, &meta));
     }
 
     // Raster images — a thumbnail with a disk cache.
     if RASTER.contains(&ext.as_str()) {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let key = blake3::hash(format!("{path}|{mtime}|{}", meta.len()).as_bytes())
-            .to_hex()
-            .to_string();
-        let cache = thumbs_dir.join(format!("{key}.jpg"));
-        let (modified, created) = file_times(&meta);
-
-        // Generate the thumbnail once; later opens reuse the cached file, which
-        // the webview loads directly via the asset protocol.
-        let ready = cache.exists()
-            || image::open(path).is_ok_and(|img| {
-                let rgb = image::DynamicImage::ImageRgb8(img.thumbnail(1024, 1024).to_rgb8());
-                let mut bytes = Vec::new();
-                rgb.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Jpeg).is_ok()
-                    && std::fs::write(&cache, &bytes).is_ok()
-            });
-
-        if ready {
-            return Ok(Preview {
-                kind: "image".into(),
-                name,
-                text: None,
-                data_url: None,
-                thumb_path: Some(cache.to_string_lossy().into_owned()),
-                size: meta.len(),
-                modified,
-                created,
-            });
+        let _ = thumbs_dir;
+        // Bound both input and decoded allocation. Decode only a bounded in-memory
+        // input so a file that grows during reading cannot bypass the input limit.
+        const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
+        if meta.len() > INPUT_LIMIT { return Ok(none_preview(name, &meta)); }
+        let bytes = read_bounded(path, INPUT_LIMIT)?;
+        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        if let Ok(img) = reader.decode() {
+            let rgb = image::DynamicImage::ImageRgb8(img.thumbnail(1024, 1024).to_rgb8());
+            let mut out = Cursor::new(Vec::new());
+            if rgb.write_to(&mut out, image::ImageFormat::Jpeg).is_ok() {
+                let (modified, created) = file_times(&meta);
+                return Ok(Preview { kind: "image".into(), name, text: None,
+                    data_url: Some(format!("data:image/jpeg;base64,{}", b64(out.get_ref()))),
+                    thumb_path: None, size: meta.len(), modified, created });
+            }
         }
         return Ok(none_preview(name, &meta));
     }
@@ -502,11 +512,7 @@ fn build_preview(thumbs_dir: &Path, path: &str) -> Result<Preview> {
     Ok(none_preview(name, &meta))
 }
 
-/// Preview: a text "head", SVG as-is, or a thumbnail of a raster image. Raster
-/// images are decoded and shrunk to 1024px on the Rust side, the result is
-/// cached on disk (key = path+mtime+size), so repeat opens are instant and work
-/// for images of any size. The heavy work goes to the blocking pool, without
-/// occupying async-runtime workers.
+/// Bounded text or raster preview; SVG disabled. No asset protocol access.
 ///
 /// Also returns the file's metadata (size, dates) for display in the FILE INFO
 /// section of the preview panel.
@@ -514,16 +520,65 @@ fn build_preview(thumbs_dir: &Path, path: &str) -> Result<Preview> {
 pub async fn read_preview(app: AppHandle, path: String) -> Result<Preview> {
     tauri::async_runtime::spawn_blocking(move || -> Result<Preview> {
         let state = app.state::<AppState>();
+        static PREVIEW_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _gate = PREVIEW_GATE.lock().map_err(|_| Error::Operation("preview lock poisoned".into()))?;
+        crate::fs::guard::check(&crate::fs::guard::storage_root(&state)?, Path::new(&path))?;
         build_preview(&state.thumbs_dir, &path)
     })
     .await
     .map_err(|e| Error::Operation(format!("preview interrupted: {e}")))?
 }
 
+fn read_bounded(path: &str, max: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max { return Err(Error::Operation("preview input exceeds limit".into())); }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub async fn read_graph_ignore(app: AppHandle, root: String) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let path = Path::new(&root).join(".gitignore");
+        crate::fs::guard::check(&crate::fs::guard::storage_root(&state)?, &path)?;
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() { return Err(Error::InvalidPath(path.display().to_string())); }
+        let bytes = read_bounded(path.to_str().ok_or_else(|| Error::InvalidPath(root))?, 256 * 1024)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }).await.map_err(|e| Error::Operation(format!("gitignore read interrupted: {e}")))?
+}
+
+#[cfg(test)]
+#[test]
+fn release03_preview_input_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.svg");
+    std::fs::write(&path, b"12345").unwrap();
+    assert!(read_bounded(path.to_str().unwrap(), 4).is_err());
+    assert_eq!(read_bounded(path.to_str().unwrap(), 5).unwrap(), b"12345");
+    assert_eq!(build_preview(dir.path(), path.to_str().unwrap()).unwrap().kind, "none");
+}
+
+#[cfg(test)]
+#[test]
+fn release03_raster_preview_is_bounded_and_inline() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = dir.path().join("small.png");
+    let large = dir.path().join("large.png");
+    image::RgbImage::new(8, 8).save(&small).unwrap();
+    image::RgbImage::new(4097, 1).save(&large).unwrap();
+    let p = build_preview(dir.path(), small.to_str().unwrap()).unwrap();
+    assert_eq!(p.kind, "image");
+    assert!(p.data_url.unwrap().starts_with("data:image/jpeg;base64,"));
+    assert!(p.thumb_path.is_none());
+    assert_eq!(build_preview(dir.path(), large.to_str().unwrap()).unwrap().kind, "none");
+}
+
 /// Create a new folder in `parent`. If the name is taken, appends " (N)".
 /// Returns the path of the created folder.
 #[tauri::command]
-pub async fn create_folder(parent: String, name: String) -> Result<String> {
+pub async fn create_folder(app: AppHandle, parent: String, name: String) -> Result<String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<String> {
         // Security: reject separators / traversal components in the name — same
         // rule as `rename_entry`. Without this, `name = "..\..\evil"` would
@@ -540,6 +595,9 @@ pub async fn create_folder(parent: String, name: String) -> Result<String> {
             candidate = base.join(format!("{name} ({n})"));
             n += 1;
         }
+        let state = app.state::<AppState>();
+        let _guard = crate::fs::guard::mutation_lock()?;
+        crate::fs::guard::check(&crate::fs::guard::storage_root(&state)?, &candidate)?;
         std::fs::create_dir(&candidate)?;
         Ok(candidate.to_string_lossy().into_owned())
     })
