@@ -54,6 +54,7 @@ pub fn run() {
             commands::system::native_icon,
             commands::tags::assign_tag,
             commands::tags::assign_identity_tag,
+            commands::tags::adopt_legacy_tag,
             commands::tags::remove_identity_tag,
             commands::tags::list_identity_tags,
             commands::tags::remove_tag,

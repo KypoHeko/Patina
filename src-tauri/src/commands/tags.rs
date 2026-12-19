@@ -118,3 +118,15 @@ pub async fn list_identity_tags(app: AppHandle, path: String, expected_identity_
         crate::index::identity_tags::list(&conn, &path, &native, id)
     }).await.map_err(|e| Error::Operation(format!("identity tag listing interrupted: {e}")))?
 }
+
+/// Explicit transfer of a reviewed legacy tag to a verified identity.
+#[tauri::command]
+pub async fn adopt_legacy_tag(app: AppHandle, path: String, expected_identity_id: String, tag_id: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = parse_identity_id(&expected_identity_id)?;
+        let state = app.state::<AppState>();
+        let mut conn = state.db()?;
+        let native = crate::platform::identity::observe(std::path::Path::new(&path))?;
+        crate::index::identity_tags::adopt(&mut conn, &path, &native, id, &tag_id)
+    }).await.map_err(|e| Error::Operation(format!("legacy tag adoption interrupted: {e}")))?
+}

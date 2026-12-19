@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, params, TransactionBehavior};
 use crate::error::{Error, Result};
 use crate::platform::identity::NativeFileIdentity;
 
-fn owner(conn: &Connection, path: &str, native: &NativeFileIdentity, expected: i64) -> Result<i64> {
+pub(crate) fn owner(conn: &Connection, path: &str, native: &NativeFileIdentity, expected: i64) -> Result<i64> {
     let id: Option<i64> = conn.query_row(
         "SELECT l.identity_id FROM file_locations l JOIN native_observations n
          ON n.identity_id = l.identity_id WHERE l.path = ?1
@@ -48,6 +48,7 @@ mod identity_tag_tests {
         for sql in [include_str!("schema/0001_tags.sql"), include_str!("schema/0014_file_identity.sql"), include_str!("schema/0016_identity_tags.sql")] {
             conn.execute_batch(sql).unwrap();
         }
+        conn.execute_batch("ALTER TABLE file_tags ADD COLUMN identity_id INTEGER").unwrap();
         conn
     }
     fn native(n: u8) -> NativeFileIdentity {
@@ -81,6 +82,20 @@ mod identity_tag_tests {
         assert_eq!(list(&conn, "a", &native(1), id).unwrap().len(), 1);
     }
     #[test]
+    fn adoption_is_explicit_and_transactional() {
+        let mut conn = fixture();
+        conn.execute("INSERT INTO file_tags(path, tag_id) VALUES ('a', 'legacy')", []).unwrap();
+        let id = register(&mut conn, "a", 1);
+        assert!(adopt(&mut conn, "a", &native(2), id, "legacy").is_err());
+        conn.execute_batch("CREATE TRIGGER reject_adopt BEFORE INSERT ON identity_tags BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(adopt(&mut conn, "a", &native(1), id, "legacy").is_err());
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_tags", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        conn.execute_batch("DROP TRIGGER reject_adopt").unwrap();
+        adopt(&mut conn, "a", &native(1), id, "legacy").unwrap();
+        assert_eq!(list(&conn, "a", &native(1), id).unwrap(), vec!["legacy".to_string()]);
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_tags", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+    #[test]
     fn legacy_tags_are_not_adopted_or_removed() {
         let mut conn = fixture();
         conn.execute("INSERT INTO file_tags(path, tag_id) VALUES ('a', 'legacy')", []).unwrap();
@@ -90,4 +105,18 @@ mod identity_tag_tests {
         set(&mut conn, "a", &native(1), id, "legacy", false).unwrap();
         assert_eq!(conn.query_row("SELECT count(*) FROM file_tags", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
+}
+
+/// Explicit adoption of one reviewed legacy tag. Never adopt on path match alone.
+pub fn adopt(conn: &mut Connection, path: &str, native: &NativeFileIdentity, expected: i64, tag: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = owner(&tx, path, native, expected)?;
+    let key = crate::index::path_key::normalize(path);
+    let removed = tx.execute("DELETE FROM file_tags WHERE path = ?1 AND tag_id = ?2 AND identity_id IS NULL", params![key, tag])?;
+    if removed != 1 {
+        return Err(Error::Operation("legacy tag is no longer available for adoption".into()));
+    }
+    tx.execute("INSERT INTO identity_tags(identity_id, tag_id) VALUES (?1, ?2) ON CONFLICT(identity_id, tag_id) DO NOTHING", params![id, tag])?;
+    tx.commit()?;
+    Ok(())
 }
