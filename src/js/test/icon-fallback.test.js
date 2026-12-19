@@ -69,3 +69,17 @@ describe('FilePanel.loadNativeIcons — native only as a fallback', () => {
     expect(requested).not.toContain('/a.js');
   });
 });
+
+
+it('rejects native icon strings containing markup', async () => {
+  const panel = new FilePanel({ mount: document.createElement('div'), store: createStore({ ...initialTabsState() }), bus: createEventBus(), side: 'left' });
+  panel._nativeIcons = new Map();
+  panel._iconPending = new Set();
+  panel.listEl = document.createElement('div');
+  panel.listEl.innerHTML = '<div class="row" data-path="/x" data-nat="1"><span class="row__icon"></span></div>';
+  nativeIcon.mockResolvedValueOnce({ dataUrl: 'data:image/png;base64,abc" /><div class="injected">' });
+  panel.loadNativeIcons();
+  await Promise.resolve();
+  expect(panel._nativeIcons.has('/x')).toBe(false);
+  expect(panel.listEl.querySelector('.injected')).toBeNull();
+});

@@ -74,27 +74,21 @@ pub fn replace_derived_for_src(
 /// Full replacement of a subtree's derived edges (after a full reindex).
 /// All non-manual edges originating in the subtree are deleted and the new ones
 /// inserted — in a single transaction. Manual links are preserved.
-pub fn replace_derived_subtree(
-    conn: &mut Connection,
-    root: &str,
-    edges: &[(String, String, String)],
-) -> Result<()> {
+pub(crate) fn replace_derived_subtree_in_transaction(conn: &Connection, root: &str, edges: &[(String, String, String)]) -> Result<()> {
     let root = normalize(root);
     let root = root.as_str();
     let (_, prefix, upper) = subtree_bounds(root);
-    let tx = conn.transaction()?;
-    tx.execute(
+    conn.execute(
         "DELETE FROM file_edges WHERE kind <> 'manual' AND (src = ?1 OR (src >= ?2 AND src < ?3))",
         (root, &prefix, &upper),
     )?;
     {
         let mut stmt =
-            tx.prepare("INSERT OR IGNORE INTO file_edges (src, dst, kind) VALUES (?1, ?2, ?3)")?;
+            conn.prepare("INSERT OR IGNORE INTO file_edges (src, dst, kind) VALUES (?1, ?2, ?3)")?;
         for (s, d, k) in edges {
             stmt.execute((&normalize(s), &normalize(d), k))?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -149,6 +143,7 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     let old = normalize(old);
     let new = normalize(new);
     let (old, new) = (old.as_str(), new.as_str());
+    if old == new { return Ok(()); }
 
     let (_, prefix, upper) = subtree_bounds(old);
     let affected: Vec<(String, String, String)> = {
@@ -165,7 +160,7 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
         return Ok(());
     }
 
-    conn.execute_batch("BEGIN")?;
+    conn.execute_batch("SAVEPOINT relink_edges")?;
     let res: Result<()> = (|| {
         for (src, dst, kind) in &affected {
             conn.execute(
@@ -194,14 +189,26 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     })();
     match res {
         Ok(()) => {
-            conn.execute_batch("COMMIT")?;
+            conn.execute_batch("RELEASE relink_edges")?;
             Ok(())
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
+            conn.execute_batch("ROLLBACK TO relink_edges; RELEASE relink_edges")?;
             Err(e)
         }
     }
+}
+
+/// Remove derived index data only. Watcher events must never erase user links.
+pub fn purge_derived(conn: &Connection, path: &str) -> Result<()> {
+    let path = normalize(path);
+    let (_, prefix, upper) = subtree_bounds(&path);
+    conn.execute(
+        "DELETE FROM file_edges WHERE kind != 'manual' AND
+         (src = ?1 OR (src >= ?2 AND src < ?3) OR dst = ?1 OR (dst >= ?2 AND dst < ?3))",
+        (&path, &prefix, &upper),
+    )?;
+    Ok(())
 }
 
 /// Delete all edges of a path and its subtree (from either end) — on move to Trash.
@@ -237,6 +244,19 @@ mod tests {
             (normalize(s), normalize(d), k),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn release01_watcher_purge_preserves_manual_links() {
+        let c = mem();
+        ins(&c, "root/a.txt", "other.txt", "manual");
+        ins(&c, "other.txt", "root/a.txt", "manual");
+        ins(&c, "root/a.txt", "other.txt", "link");
+        ins(&c, "other.txt", "root/a.txt", "mention");
+        ins(&c, "root2/a.txt", "other.txt", "link");
+        purge_derived(&c, "root").unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM file_edges WHERE kind='manual'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(c.query_row("SELECT count(*) FROM file_edges WHERE kind!='manual'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     let old = normalize(old);
     let new = normalize(new);
     let (old, new) = (old.as_str(), new.as_str());
+    if old == new { return Ok(()); }
 
     let (sep, prefix, upper) = subtree_bounds(old);
 
@@ -96,27 +97,28 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     }
 
     // A single burst instead of N autocommit writes to the WAL. Roll back on error.
-    conn.execute_batch("BEGIN")?;
+    conn.execute_batch("SAVEPOINT relink_tags")?;
     let res: Result<()> = (|| {
         let mut stmt = conn
-            .prepare("UPDATE OR IGNORE file_tags SET path = ?1 WHERE path = ?2 AND tag_id = ?3")?;
+            .prepare("INSERT INTO file_tags (path, tag_id) VALUES (?1, ?2) ON CONFLICT(path, tag_id) DO NOTHING")?;
         for (path, tag_id) in &rows {
             let new_path = if path == old {
                 new.to_string()
             } else {
                 format!("{new}{sep}{}", &path[prefix.len()..])
             };
-            stmt.execute((&new_path, path, tag_id))?;
+            stmt.execute((&new_path, tag_id))?;
+            conn.execute("DELETE FROM file_tags WHERE path = ?1 AND tag_id = ?2", (path, tag_id))?;
         }
         Ok(())
     })();
     match res {
         Ok(()) => {
-            conn.execute_batch("COMMIT")?;
+            conn.execute_batch("RELEASE relink_tags")?;
             Ok(())
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
+            conn.execute_batch("ROLLBACK TO relink_tags; RELEASE relink_tags")?;
             Err(e)
         }
     }

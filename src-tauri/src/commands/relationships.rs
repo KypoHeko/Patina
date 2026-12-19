@@ -18,8 +18,8 @@ use crate::state::AppState;
 pub async fn add_relationship(app: AppHandle, a: String, b: String) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let conn = state.db()?;
-        edges::add_manual(&conn, &a, &b)
+        let mut conn = state.db()?;
+        change_manual(&mut conn, &a, &b, true, crate::index::identity_tags::live_owner)
     })
     .await
     .map_err(|e| Error::Operation(format!("add_relationship interrupted: {e}")))?
@@ -29,11 +29,58 @@ pub async fn add_relationship(app: AppHandle, a: String, b: String) -> Result<()
 pub async fn remove_relationship(app: AppHandle, a: String, b: String) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let conn = state.db()?;
-        edges::remove_manual(&conn, &a, &b)
+        let mut conn = state.db()?;
+        change_manual(&mut conn, &a, &b, false, crate::index::identity_tags::live_owner)
     })
     .await
     .map_err(|e| Error::Operation(format!("remove_relationship interrupted: {e}")))?
+}
+
+/// Keep the visible graph and its ordinary edit commands consistent.
+fn change_manual<F>(conn: &mut Connection, a: &str, b: &str, present: bool, mut live: F) -> Result<()>
+where F: FnMut(&Connection, &str) -> Result<Option<i64>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if normalize(a) == normalize(b) { return Err(Error::Operation("self or ambiguous relationship".into())); }
+    let mut ids = Vec::new();
+    for path in [a, b] {
+        let registered = crate::index::identity_tags::registered_owner(&tx, path)?;
+        let observed = live(&tx, path)?;
+        if registered.is_some() && registered != observed {
+            return Err(Error::Operation("registered relationship endpoint changed; reconcile first".into()));
+        }
+        ids.push(observed);
+    }
+    if let (Some(a_id), Some(b_id)) = (ids[0], ids[1]) {
+        if a_id == b_id { return Err(Error::Operation("self relationship".into())); }
+        let pair = (a_id.min(b_id), a_id.max(b_id));
+        if present {
+            tx.execute("INSERT OR IGNORE INTO identity_edges(a,b) VALUES (?1,?2)", pair)?;
+        } else {
+            tx.execute("DELETE FROM identity_edges WHERE a=?1 AND b=?2", pair)?;
+            edges::remove_manual(&tx, a, b)?;
+        }
+    } else if present { edges::add_manual(&tx, a, b)?; }
+    else { edges::remove_manual(&tx, a, b)?; }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn release03_visible_relationship_removal_clears_both_models() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(include_str!("../index/schema/0004_relationships.sql")).unwrap();
+    conn.execute_batch(include_str!("../index/schema/0006_file_edges.sql")).unwrap();
+    conn.execute_batch(include_str!("../index/schema/0014_file_identity.sql")).unwrap();
+    conn.execute_batch(include_str!("../index/schema/0017_identity_edges.sql")).unwrap();
+    conn.execute_batch("INSERT INTO file_identities(id,created_at) VALUES (1,0),(2,0); INSERT INTO file_locations(path,identity_id,last_seen) VALUES ('a',1,0),('b',2,0);").unwrap();
+    let live = |_: &Connection, path: &str| Ok(Some(if path == "a" { 1 } else { 2 }));
+    change_manual(&mut conn, "a", "b", true, live).unwrap();
+    edges::add_manual(&conn, "a", "b").unwrap();
+    change_manual(&mut conn, "a", "b", false, live).unwrap();
+    for table in ["identity_edges", "file_edges"] {
+        assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
 }
 
 #[derive(Serialize)]
@@ -98,7 +145,7 @@ pub async fn file_graph(app: AppHandle, seeds: Vec<String>, hops: usize) -> Resu
             display.entry(e.dst.clone()).or_insert_with(|| e.dst.clone());
         }
 
-        let nodes: Vec<GraphNode> = display
+        let mut nodes: Vec<GraphNode> = display
             .iter()
             .map(|(canon, disp)| {
                 // metadata by the canonical key (as file_index stores it),
@@ -110,7 +157,7 @@ pub async fn file_graph(app: AppHandle, seeds: Vec<String>, hops: usize) -> Resu
 
         // Translate edges from canonical keys to displayed paths, otherwise on
         // the front end they will not "attach" to nodes (nodes are now under seed paths).
-        let edges: Vec<Edge> = edges
+        let mut edges: Vec<Edge> = edges
             .into_iter()
             .map(|e| Edge {
                 src: display.get(&e.src).cloned().unwrap_or(e.src),
@@ -119,6 +166,28 @@ pub async fn file_graph(app: AppHandle, seeds: Vec<String>, hops: usize) -> Resu
             })
             .collect();
 
+        // The current graph requests direct neighbors. Keep identity edges
+        // exact, and never attach them to a differently spelled legacy node.
+        let projected = crate::index::identity_edges::projected_neighbors(
+            &conn, &seeds, crate::index::identity_tags::live_owner,
+        )?;
+        let mut exact: std::collections::HashSet<String> = nodes.iter().map(|n| n.path.clone()).collect();
+        for edge in projected {
+            if [&edge.src, &edge.dst].iter().any(|p| {
+                display.get(&normalize(p)).is_some_and(|existing| existing != *p)
+            }) || normalize(&edge.src) == normalize(&edge.dst) { continue; }
+            for path in [&edge.src, &edge.dst] {
+                if exact.insert(path.clone()) {
+                    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                    let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+                    nodes.push(GraphNode {path:path.clone(),name,is_dir});
+                    display.insert(normalize(path),path.clone());
+                }
+            }
+            if !edges.iter().any(|e| e.kind==edge.kind && ((e.src==edge.src && e.dst==edge.dst)||(e.src==edge.dst && e.dst==edge.src))) {
+                edges.push(edge);
+            }
+        }
         Ok(GraphData { nodes, edges })
     })
     .await
@@ -187,4 +256,27 @@ pub async fn hash_graph_files(app: AppHandle, paths: Vec<String>) -> Result<Vec<
     })
     .await
     .map_err(|e| Error::Operation(format!("hash_graph_files interrupted: {e}")))?
+}
+
+#[tauri::command]
+pub async fn set_identity_relationship(app: AppHandle, a: String, b: String, a_id: String, b_id: String, present: bool) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let parse = |s: &str| s.parse::<i64>().map_err(|_| Error::Operation("invalid identity ID".into()));
+        let state = app.state::<AppState>();
+        let mut conn = state.db()?;
+        let na = crate::platform::identity::observe(std::path::Path::new(&a))?;
+        let nb = crate::platform::identity::observe(std::path::Path::new(&b))?;
+        crate::index::identity_edges::set(&mut conn, (&a, &na, parse(&a_id)?), (&b, &nb, parse(&b_id)?), present)
+    }).await.map_err(|e| Error::Operation(format!("identity relationship interrupted: {e}")))?
+}
+
+#[tauri::command]
+pub async fn list_identity_relationships(app: AppHandle, path: String, expected_identity_id: String) -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = expected_identity_id.parse::<i64>().map_err(|_| Error::Operation("invalid identity ID".into()))?;
+        let state = app.state::<AppState>();
+        let conn = state.db_read()?;
+        let native = crate::platform::identity::observe(std::path::Path::new(&path))?;
+        crate::index::identity_edges::list(&conn, &path, &native, id)
+    }).await.map_err(|e| Error::Operation(format!("identity relationship listing interrupted: {e}")))?
 }

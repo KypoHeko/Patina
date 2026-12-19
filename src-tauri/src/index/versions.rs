@@ -3,7 +3,16 @@
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+
+pub(crate) fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn require_hash(hash: &str) -> Result<()> {
+    if !valid_hash(hash) { return Err(Error::Operation("invalid CAS hash".into())); }
+    Ok(())
+}
 use crate::index::path_bounds::{remap, subtree_bounds};
 use crate::index::path_key::normalize;
 use crate::index::chunker::Chunk;
@@ -164,19 +173,26 @@ pub fn get(conn: &Connection, id: i64) -> Result<Option<Version>> {
 /// Delete a version by id. Returns (path, hash, strategy) of the removed row —
 /// so the caller can decide whether to delete the blob/chunks.
 pub fn delete(conn: &Connection, id: i64) -> Result<Option<(String, String, String)>> {
-    let removed = conn
-        .query_row(
-            "SELECT path, hash, strategy FROM versions WHERE id = ?1",
-            [id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-        )
-        .optional()?;
-    if let Some((..)) = &removed {
-        // Also delete the version's chunks (if strategy='chunked')
-        conn.execute("DELETE FROM version_chunks WHERE version_id = ?1", [id])?;
-        conn.execute("DELETE FROM versions WHERE id = ?1", [id])?;
+    conn.execute_batch("SAVEPOINT delete_version")?;
+    let result: Result<Option<(String, String, String)>> = (|| {
+        let removed = conn
+            .query_row(
+                "SELECT path, hash, strategy FROM versions WHERE id = ?1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()?;
+        if let Some((..)) = &removed {
+            // Also delete the version's chunks (if strategy='chunked')
+            conn.execute("DELETE FROM version_chunks WHERE version_id = ?1", [id])?;
+            conn.execute("DELETE FROM versions WHERE id = ?1", [id])?;
+        }
+        Ok(removed)
+    })();
+    match result {
+        Ok(value) => { conn.execute_batch("RELEASE delete_version")?; Ok(value) }
+        Err(e) => { conn.execute_batch("ROLLBACK TO delete_version; RELEASE delete_version")?; Err(e) }
     }
-    Ok(removed)
 }
 
 /// Check whether anyone still references this blob hash.
@@ -289,6 +305,7 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     let old = normalize(old);
     let new = normalize(new);
     let (old, new) = (old.as_str(), new.as_str());
+    if old == new { return Ok(()); }
 
     let (_, prefix, upper) = subtree_bounds(old);
     let affected: Vec<(i64, String)> = {
@@ -301,7 +318,7 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
         return Ok(());
     }
 
-    conn.execute_batch("BEGIN")?;
+    conn.execute_batch("SAVEPOINT relink_versions")?;
     let res: Result<()> = (|| {
         let mut stmt = conn.prepare("UPDATE versions SET path = ?1 WHERE id = ?2")?;
         for (id, path) in &affected {
@@ -313,11 +330,11 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
     })();
     match res {
         Ok(()) => {
-            conn.execute_batch("COMMIT")?;
+            conn.execute_batch("RELEASE relink_versions")?;
             Ok(())
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
+            conn.execute_batch("ROLLBACK TO relink_versions; RELEASE relink_versions")?;
             Err(e)
         }
     }
@@ -327,30 +344,37 @@ pub fn relink(conn: &Connection, old: &str, new: &str) -> Result<()> {
 /// Blobs and chunks are not deleted: they are content-addressed and may be
 /// referenced by other paths; garbage collection is a separate task.
 pub fn purge(conn: &Connection, path: &str) -> Result<()> {
-    let path = normalize(path);
-    let path = path.as_str();
-    let (_, prefix, upper) = subtree_bounds(path);
+    conn.execute_batch("SAVEPOINT purge_versions")?;
+    let result: Result<()> = (|| {
+        let path = normalize(path);
+        let path = path.as_str();
+        let (_, prefix, upper) = subtree_bounds(path);
 
-    // Delete chunks for chunked versions
-    let version_ids: Vec<i64> = {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM versions WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
-        )?;
-        stmt.query_map((path, &prefix, &upper), |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    if !version_ids.is_empty() {
-        // Delete chunks in batches
-        for chunk_id in &version_ids {
-            conn.execute("DELETE FROM version_chunks WHERE version_id = ?1", [chunk_id])?;
+        // Delete chunks for chunked versions
+        let version_ids: Vec<i64> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM versions WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            )?;
+            stmt.query_map((path, &prefix, &upper), |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if !version_ids.is_empty() {
+            // Delete chunks in batches
+            for chunk_id in &version_ids {
+                conn.execute("DELETE FROM version_chunks WHERE version_id = ?1", [chunk_id])?;
+            }
         }
-    }
 
-    conn.execute(
-        "DELETE FROM versions WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
-        (path, &prefix, &upper),
-    )?;
-    Ok(())
+        conn.execute(
+            "DELETE FROM versions WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+            (path, &prefix, &upper),
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => { conn.execute_batch("RELEASE purge_versions")?; Ok(()) }
+        Err(e) => { conn.execute_batch("ROLLBACK TO purge_versions; RELEASE purge_versions")?; Err(e) }
+    }
 }
 
 #[cfg(test)]
@@ -433,6 +457,19 @@ mod tests {
         let removed = delete(&c, 1).unwrap();
         assert_eq!(removed, Some((normalize("C:\\file.txt"), "h1".to_string(), "zstd".to_string())));
         assert_eq!(count_for(&c, "C:\\file.txt").unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_delete_keeps_manifest() {
+        let c = mem();
+        let id = insert(&c, "file", 1, 1, "h", "v1", "chunked", None).unwrap();
+        insert_chunks(&c, id, &[Chunk { hash: "c".into(), size: 1 }]).unwrap();
+        c.execute_batch("CREATE TRIGGER reject_delete BEFORE DELETE ON versions BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(delete(&c, id).is_err());
+        assert!(get(&c, id).unwrap().is_some());
+        assert_eq!(get_chunks(&c, id).unwrap().len(), 1);
+        assert!(purge(&c, "file").is_err());
+        assert_eq!(get_chunks(&c, id).unwrap().len(), 1);
     }
 
     #[test]

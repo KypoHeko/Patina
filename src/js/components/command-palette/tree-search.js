@@ -2,10 +2,9 @@
 // the persistent file index. Mixed into CommandPalette.prototype.
 
 import { searchFiles } from '../../api/fs.js';
-import { startIndex } from '../../api/indexing.js';
 import { t } from '../../lib/i18n.js';
 
-const TREE_LIMIT = 20000; // ceiling for the subtree walk
+const TREE_LIMIT = 50000; // matches backend full-scan ceiling
 
 export const TreeSearchMixin = {
   onTreeInput() {
@@ -18,9 +17,7 @@ export const TreeSearchMixin = {
   },
 
   ensureIndexed(root) {
-    if (this._indexedRoots.has(root)) return Promise.resolve();
-    this._indexedRoots.add(root);
-    return startIndex(root, false).catch(() => {});
+    return this.ensureIndexBuild(root, false);
   },
 
   // Normal mode — server-side substring search (little data over IPC).
@@ -37,7 +34,7 @@ export const TreeSearchMixin = {
 
     if (!silent) this._lastSig = null; // null, so an empty result still re-renders (clears loading)
 
-    if (this._regex && this._treeBase) {
+    if (this._regex && this._treeBase && this._indexedRoots.has(root)) {
       this.commitResults(this._treeBase, seq);
       return;
     }
@@ -48,18 +45,21 @@ export const TreeSearchMixin = {
     }
     const fetchQuery = this._regex ? '' : q;
     this.ensureIndexed(root)
-      .then(() => searchFiles(root, fetchQuery, TREE_LIMIT))
+      .then(() => {
+        if (seq !== this._scanSeq || !this._open || root !== this._root) return [];
+        return searchFiles(root, fetchQuery, TREE_LIMIT);
+      })
       .then((list) => {
+        if (seq !== this._scanSeq || !this._open || root !== this._root) return;
         const arr = list || [];
         if (this._regex) this._treeBase = arr;
         this.commitResults(arr, seq);
       })
-      .catch(() => {
-        if (seq !== this._scanSeq || !this._open || silent) return;
-        this._loading = false;
-        this._entries = [];
-        this._lastSig = this._resultsSig([]);
-        this.update();
+      .catch((error) => {
+        if (seq !== this._scanSeq || !this._open || root !== this._root) return;
+        this._indexedRoots.delete(root);
+        this._treeBase = null;
+        this.showHint(`Search failed: ${error}`);
       });
   },
 };

@@ -58,6 +58,7 @@ pub fn compress(
 
 /// Decompress zstd-compressed data. If the version was compressed with a
 /// dictionary, load that dictionary and use it.
+#[cfg(test)]
 pub fn decompress(data: &[u8], dicts_dir: &Path, dict_id: Option<i64>) -> Result<Vec<u8>> {
     if let Some(id) = dict_id {
         let dict_path = dict_file(dicts_dir, id);
@@ -76,6 +77,62 @@ pub fn decompress(data: &[u8], dicts_dir: &Path, dict_id: Option<i64>) -> Result
     let decompressed =
         zstd::decode_all(data).map_err(|e| Error::Operation(format!("zstd decode: {e}")))?;
     Ok(decompressed)
+}
+
+/// Resolve legacy dictionary metadata against the actual content. Only a
+/// decoded payload matching both size and BLAKE3 is accepted.
+pub fn decompress_verified(
+    data: &[u8], dicts_dir: &Path, preferred: Option<i64>,
+    size: i64, hash: &str,
+) -> Result<(Vec<u8>, Option<i64>)> {
+    let size = u64::try_from(size)
+        .map_err(|_| Error::Operation("invalid version size".into()))?;
+    let limit = size.checked_add(1)
+        .ok_or_else(|| Error::Operation("invalid version size".into()))?;
+    let attempt = |id: Option<i64>| -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        if let Some(id) = id {
+            let dict = fs::read(dict_file(dicts_dir, id))?;
+            let decoder = zstd::Decoder::with_dictionary(data, &dict)?;
+            decoder.take(limit).read_to_end(&mut output)?;
+        } else {
+            let decoder = zstd::Decoder::new(data)?;
+            decoder.take(limit).read_to_end(&mut output)?;
+        }
+        if output.len() as u64 != size || blake3::hash(&output).to_hex().as_str() != hash {
+            return Err(Error::Operation("version content failed integrity verification".into()));
+        }
+        Ok(output)
+    };
+    // A plain frame may also decode with an irrelevant dictionary loaded.
+    // Prefer no dictionary if the verified bytes do not need one.
+    if let Ok(bytes) = attempt(None) {
+        return Ok((bytes, None));
+    }
+    if preferred.is_some() {
+        if let Ok(bytes) = attempt(preferred) {
+            return Ok((bytes, preferred));
+        }
+    }
+    match fs::read_dir(dicts_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(id) = name.to_str().and_then(|n| n.strip_prefix("dict-"))
+                    .and_then(|n| n.strip_suffix(".zstd"))
+                    .and_then(|n| n.parse::<i64>().ok()) else { continue };
+                if id > 0 && Some(id) != preferred {
+                    if let Ok(bytes) = attempt(Some(id)) {
+                        return Ok((bytes, Some(id)));
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Err(Error::Operation("no dictionary can decode and verify version content".into()))
 }
 
 /// Train a new dictionary from existing compressed blobs.
@@ -100,7 +157,11 @@ pub fn train_dict(dicts_dir: &Path, samples: &[Vec<u8>], new_dict_id: i64) -> Re
         .map_err(|e| Error::Operation(format!("zstd dict train: {e}")))?;
 
     let path = dict_file(dicts_dir, new_dict_id);
-    fs::write(&path, &dict_data).map_err(Error::Io)?;
+    // Published dictionaries are immutable: old blobs may still need them.
+    let mut tmp = tempfile::NamedTempFile::new_in(dicts_dir)?;
+    std::io::Write::write_all(&mut tmp, &dict_data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(&path).map_err(|e| Error::Io(e.error))?;
     Ok(path)
 }
 
@@ -177,6 +238,25 @@ mod tests {
 
         let decompressed = decompress(&compressed, &dicts, Some(1)).unwrap();
         assert_eq!(decompressed, data);
+    }
+
+    #[test]
+    fn verified_decoder_recovers_dictionary_and_rejects_bad_hash() {
+        let dir = TempDir::new().unwrap();
+        let samples: Vec<Vec<u8>> = (0..64).map(|i|
+            format!("Sample document #{i}: common text pattern, shared words {i}. ")
+                .repeat(100).into_bytes()).collect();
+        let path = train_dict(dir.path(), &samples, 1).unwrap();
+        let original = fs::read(&path).unwrap();
+        let data = b"Sample document content with some common text pattern. ".repeat(80);
+        let hash = blake3::hash(&data).to_hex().to_string();
+        let (compressed, _) = compress(&data, dir.path(), Some(1)).unwrap();
+        let (decoded, actual) = decompress_verified(&compressed, dir.path(), Some(999), data.len() as i64, &hash).unwrap();
+        assert_eq!(actual, Some(1));
+        assert_eq!(decoded, data);
+        assert!(decompress_verified(&compressed, dir.path(), Some(1), data.len() as i64, "bad").is_err());
+        assert!(train_dict(dir.path(), &samples, 1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]

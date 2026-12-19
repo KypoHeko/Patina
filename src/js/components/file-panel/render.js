@@ -10,6 +10,8 @@ import { fileIcon, hasOwnIcon } from '../../lib/icons.js';
 import { nativeIcon } from '../../api/system.js';
 import { TAGS } from '../../config/tags.js';
 
+const isNativeIcon = (value) => typeof value === 'string' && value.length <= 128 * 1024 && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(value);
+
 const TAG_COLOR = Object.fromEntries(TAGS.map((tag) => [tag.id, tag.color]));
 
 export const RenderMixin = {
@@ -225,7 +227,7 @@ export const RenderMixin = {
         const own = hasOwnIcon(e);
         row.dataset.nat = own ? '' : '1';
         row.style.top = (i * rowH) + 'px';
-        const iconHtml = (!own && this._nativeIcons.has(path))
+        const iconHtml = (!own && isNativeIcon(this._nativeIcons.get(path)))
           ? `<img class="row__native-icon" src="${this._nativeIcons.get(path)}" width="16" height="16" alt="" draggable="false">`
           : fileIcon(e);
         let size;
@@ -279,7 +281,7 @@ export const RenderMixin = {
     for (const p of paths) {
       nativeIcon(p, 16).then((result) => {
         this._iconPending.delete(p);
-        if (result && result.dataUrl) {
+        if (isNativeIcon(result?.dataUrl)) {
           this._nativeIcons.set(p, result.dataUrl);
           // Update the icon in the DOM without a full re-render
           const iconSpan = this.listEl.querySelector(`.row[data-path="${CSS.escape(p)}"] .row__icon`);

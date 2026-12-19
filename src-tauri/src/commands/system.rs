@@ -29,7 +29,10 @@ pub struct Location {
 
 /// Open a path in the default application (.lnk shortcuts are resolved by the OS).
 #[tauri::command]
-pub fn open_path(path: String) -> Result<()> {
+pub fn open_path(app: AppHandle, path: String) -> Result<()> {
+    let state = app.state::<AppState>();
+    crate::fs::guard::check(&crate::fs::guard::storage_root(&state)?, std::path::Path::new(&path))?;
+    std::fs::metadata(&path)?;
     open::that(&path)?;
     Ok(())
 }
@@ -256,33 +259,15 @@ fn list_storage_sync() -> Vec<Storage> {
 /// converts it to PNG and returns it as a data URL. On other platforms it
 /// returns None — the front end uses an SVG fallback.
 ///
-/// Icons are cached on disk (key = path+mtime+size), so repeat requests are
-/// instant. The heavy work goes to the blocking pool.
+/// The frontend caches icons in memory. The heavy work goes to the blocking pool.
 #[tauri::command]
 pub async fn native_icon(app: AppHandle, path: String, size: u32) -> Result<Option<NativeIconResult>> {
     tauri::async_runtime::spawn_blocking(move || -> Result<Option<NativeIconResult>> {
-        // Disk cache: key = blake3(path + mtime + size)
         let state = app.state::<AppState>();
-        let meta = std::fs::metadata(&path);
-        let mtime = meta.as_ref().ok().and_then(|m| {
-            m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis())
-        }).unwrap_or(0);
-        let fsize = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let cache_key = blake3::hash(format!("{path}|{mtime}|{fsize}|icon{size}").as_bytes())
-            .to_hex().to_string();
-        let cache_path = state.thumbs_dir.join(format!("icon_{cache_key}.bin"));
-
-        // Check the cache
-        if let Ok(cached) = std::fs::read(&cache_path)
-            && let Ok(data_url) = String::from_utf8(cached) {
-                return Ok(Some(NativeIconResult {
-                    data_url,
-                    width: size,
-                    height: size,
-                }));
-            }
-
+        if !(1..=64).contains(&size) { return Err(Error::Operation("invalid native icon size".into())); }
+        crate::fs::guard::check(&crate::fs::guard::storage_root(&state)?, std::path::Path::new(&path))?;
+        // The frontend already caches icons. Do not read arbitrary cached strings
+        // from disk or follow a replaced cache file when publishing an icon.
         // Get the native icon
         let icon = crate::platform::get_native_icon(&path, size);
         match icon {
@@ -291,8 +276,6 @@ pub async fn native_icon(app: AppHandle, path: String, size: u32) -> Result<Opti
                     "data:image/png;base64,{}",
                     crate::commands::fs::b64(&ni.png)
                 );
-                // Save to the cache
-                let _ = std::fs::write(&cache_path, data_url.as_bytes());
                 Ok(Some(NativeIconResult {
                     data_url,
                     width: ni.width,

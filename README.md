@@ -4,7 +4,7 @@
 
 **Experimental file manager**
 
-`0.1` · Windows 10 · Rust + Tauri 2 · vanilla HTML/CSS/JS
+`0.2.0` release candidate · Windows 10/11 · Rust + Tauri 2 · vanilla HTML/CSS/JS
 
 ![alt text](images/readme.png)
 
@@ -26,7 +26,7 @@ Patina is an attempt to build a tool designed **around an index, not around a fi
 - **Virtualized list** — smooth performance on directories with tens of thousands of files.
 - **Full keyboard navigation** — arrows, `Home`/`End`, `Enter` to open, `Backspace` to go up, `Shift+Arrow` to extend the selection (see [Hotkeys](#hotkeys)).
 - **Right-click context menu** — open, show in Explorer, rename, tag, find duplicates, delete; the empty-area menu creates a folder.
-- **Native file icons** (like in Explorer), loaded lazily and cached on disk.
+- **Native file icons** (like in Explorer), loaded lazily.
 - Columns: name, type, tags, size (including computed folder sizes), modified date.
 
 ### Search — command palette (`Ctrl+K`)
@@ -43,14 +43,14 @@ Patina is an attempt to build a tool designed **around an index, not around a fi
 ### Smart tools
 - **Relationship graph** (`Ctrl+G`) — an interactive canvas graph of dependencies and back-references between files.
 - **Duplicate finder** (`Ctrl+D`) — grouping by content hash (BLAKE3), with Keep/Delete actions.
-- **Version history** — from the preview panel: snapshot any file, browse a timeline, restore, and delete versions; before a restore a safety copy of the current state is taken automatically.
+- **Version history** — from the preview panel: snapshot any file, browse a timeline, recover to a non-overwriting path, and delete version records; retained CAS data is not automatically garbage-collected.
 - **Preview** — image thumbnails and text, plus a file info panel (metadata, tags, versions).
 
 ### File operations
 - Copy, move, rename, create folders.
 - **Drag-and-drop** — drag entries between panes or onto a folder to copy/move them.
-- Delete **to the Recycle Bin** (native `IFileOperation` on Windows — UAC, long-path, and UNC-path support).
-- Name-conflict detection with a confirmation dialog.
+- Delete via native Windows `IFileOperation`, requesting the Recycle Bin; read system warnings carefully and cancel if permanent deletion is offered.
+- Name-conflict detection; overwriting during copy or move is disabled.
 - Open in the default app and "Show in Explorer".
 
 ### Appearance and language
@@ -58,7 +58,7 @@ Patina is an attempt to build a tool designed **around an index, not around a fi
 - **Interface localization** — English and Russian. The language is auto-detected on first launch (browser locale, Russian by default), can be switched in the UI, and is remembered.
 
 ### Live index
-- Incremental sync via the **NTFS USN Journal** — no constant disk rescanning.
+- USN Journal synchronization is deferred; the current release uses scans and file watching.
 - Real-time change watching (`notify`).
 - Background aggregation of folder sizes.
 
@@ -95,7 +95,7 @@ Patina is an attempt to build a tool designed **around an index, not around a fi
 | Layer | Stack |
 |---|---|
 | Backend | Rust, Tauri 2 |
-| Index | SQLite (rusqlite, WAL), 13 migrations |
+| Index | SQLite (rusqlite, WAL), 17 migrations |
 | Hashing | BLAKE3 |
 | Versions | content-addressed storage: full / zstd with a dictionary / chunked deduplication |
 | Platform | WinAPI (`windows`): native icons, Recycle Bin, volumes, USN Journal |
@@ -105,27 +105,31 @@ Patina is an attempt to build a tool designed **around an index, not around a fi
 
 Architecture: the frontend talks to the backend **only** through a thin layer of `invoke` wrappers (`src/js/api/`). State is a single observable store plus an event bus. The backend is split into layers: commands (IPC) → services (fs/index/indexer) → repositories → models; platform-specific code is isolated behind `cfg` flags.
 
-Security: strict CSP, `freezePrototype`, disabled native drag-drop, minimal capabilities (`core:default`), no outbound network, and escaping of all data inserted into the DOM.
+Security: CSP, `freezePrototype`, disabled native drag-drop, minimal capabilities (`core:default`), disabled global Asset Protocol, bounded IPC previews and filesystem mutation guards. These controls are not a complete sandbox.
 
 ---
 
 ## Build and run
 
-**Requires:** Rust ≥ 1.85 (edition 2024), Node.js (only for frontend tests), [Tauri system dependencies](https://tauri.app/start/prerequisites/).
+**Requires:** current stable Rust with MSVC, Node.js 24 LTS (frontend tests), Tauri CLI 2.11.2, [Tauri system dependencies](https://tauri.app/start/prerequisites/).
 
-```bash
+```powershell
+# Install the CLI
+cargo install tauri-cli --version 2.11.2 --locked
+
 # Run in development mode
 cargo tauri dev
 
 # Release build (installer)
-cargo tauri build
+cargo tauri build --bundles nsis -- --locked
 
 # Frontend tests
-npm install
+npm ci
+npm run verify:release
 npm test
 
 # Backend tests
-cd src-tauri && cargo test
+cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 
 ---
@@ -159,13 +163,20 @@ patina/
 
 ## Status
 
-**0.1 — early version.** The priority platform is Windows 10. Cross-platform code is partially in place, but it is not a goal of this release.
+**0.2.0 — release candidate until QA is signed off.** Windows x64 is the supported release target; Windows 10/11 require manual acceptance. See [release checklist](docs/RELEASE-QA.md).
 
 ### Known limitations
 - The "Cloud" storage type is not detected yet (shown as a plain "Disk").
 - The duplicate finder and content index work over the subtree of the active root.
-- Restoring a version overwrites the live file (the current state is saved to history beforehand).
+- Restoring a version never overwrites an existing file; recovery produces a separate copy when needed. Legacy history is path-based and may belong to a previous file.
+- SVG preview, overwriting destinations and some reparse-point / cross-volume operations are restricted.
+- The full index has explicit resource limits; exceeding them requires a smaller root. Only one recursive index root is actively watched.
+- CAS garbage collection and full automatic identity reconciliation are deferred.
+- Installers are unsigned unless a separate signing process is configured; do not bypass OS warnings.
 - Interface localization covers English and Russian only.
+
+### Upgrading from 0.1
+Close all Patina processes and back up the entire application data directory (including SQLite and CAS) before upgrading. Keep the backup until acceptance is complete. Downgrading the executable does not roll back the database schema. Never run old and new builds against the same active store.
 
 ---
 

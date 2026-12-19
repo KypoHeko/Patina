@@ -5,9 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::io::Read;
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use notify::{recommended_watcher, Event, RecursiveMode, Watcher};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{Error, Result};
 use crate::index::file_index::{self, IndexRow};
@@ -16,7 +19,33 @@ use crate::index::text_detect;
 use crate::indexer::{build_row, links};
 use crate::state::AppState;
 
-const SCAN_LIMIT: usize = 50_000;
+pub(crate) const SCAN_LIMIT: usize = 50_000;
+const CONTENT_BUDGET: usize = 64 * 1024 * 1024;
+const EDGE_BUDGET: usize = 200_000;
+const PATH_BUDGET: usize = 32 * 1024 * 1024;
+const EDGE_BYTES_BUDGET: usize = 32 * 1024 * 1024;
+const WATCH_QUEUE: usize = 128;
+static WATCH_GENERATION: AtomicU64 = AtomicU64::new(1);
+static START_REQUEST: AtomicU64 = AtomicU64::new(0);
+// Serialize disk observation through SQL publication, including watcher updates.
+static INDEX_GATE: Mutex<()> = Mutex::new(());
+static START_GATE: Mutex<()> = Mutex::new(());
+fn index_gate() -> Result<MutexGuard<'static, ()>> {
+    INDEX_GATE.lock().map_err(|_| Error::Operation("index gate poisoned".into()))
+}
+
+fn read_body(path: &Path) -> Result<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(text_detect::MAX_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > text_detect::MAX_FILE {
+        return Err(Error::Operation(format!("file grew during indexing: {}", path.display())));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+fn budget_add(used: usize, next: usize, limit: usize) -> Result<usize> {
+    used.checked_add(next).filter(|n| *n <= limit)
+        .ok_or_else(|| Error::Operation("index resource budget exceeded; previous index retained".into()))
+}
 const MENTION_SCAN_CAP: usize = 100_000; // upper bound of the body for the mention scan
 
 /// Explicit outgoing edges of a single file from its body (links/imports,
@@ -29,7 +58,8 @@ pub(crate) fn explicit_out_edges(
     src_path: &str,
     body: &str,
     known_paths: Option<&HashSet<String>>,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>> {
+    let mut edge_bytes = 0usize;
     let ext = ext_lower(src_path);
     let kind = links::kind_for(&ext);
     let mut seen: HashSet<String> = HashSet::new();
@@ -39,10 +69,12 @@ pub(crate) fn explicit_out_edges(
             && dst != src_path
             && seen.insert(dst.clone())
         {
+            budget_add(out.len(), 1, EDGE_BUDGET)?;
+            edge_bytes = budget_add(edge_bytes, dst.len() + kind.len(), EDGE_BYTES_BUDGET)?;
             out.push((dst, kind.to_string()));
         }
     }
-    out
+    Ok(out)
 }
 
 /// The full set of subtree edges: explicit links/imports + a mention layer by
@@ -52,11 +84,11 @@ pub(crate) fn build_edges(
     root: &str,
     content_rows: &[content_index::ContentRow],
     rows: &[IndexRow],
-) -> Vec<(String, String, String)> {
+) -> Result<Vec<(String, String, String)>> {
     use aho_corasick::AhoCorasickBuilder;
 
     // Build an in-memory set of all normalized file paths in the subtree.
-    let known_paths: HashSet<String> = rows.iter().map(|r| r.path.clone()).collect();
+    let known_paths: HashSet<String> = rows.iter().map(|r| crate::index::path_key::normalize(&r.path)).collect();
 
     // basename(lower) -> the unique path (None if the name is not unique).
     let mut by_name: HashMap<String, Option<String>> = HashMap::new();
@@ -72,13 +104,16 @@ pub(crate) fn build_edges(
             .or_insert_with(|| Some(r.path.clone()));
     }
 
+    let mut edge_bytes = 0usize;
     let mut out: Vec<(String, String, String)> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
 
     // 1) Explicit links/imports.
     for cr in content_rows {
-        for (dst, kind) in explicit_out_edges(&cr.path, &cr.body, Some(&known_paths)) {
+        for (dst, kind) in explicit_out_edges(&cr.path, &cr.body, Some(&known_paths))? {
             if seen.insert((cr.path.clone(), dst.clone())) {
+                budget_add(out.len(), 1, EDGE_BUDGET)?;
+                edge_bytes = budget_add(edge_bytes, cr.path.len() + dst.len() + kind.len(), EDGE_BYTES_BUDGET)?;
                 out.push((cr.path.clone(), dst, kind));
             }
         }
@@ -96,7 +131,7 @@ pub(crate) fn build_edges(
         .collect();
 
     if unique.is_empty() {
-        return out;
+        return Ok(out);
     }
 
     // One Aho-Corasick automaton for all names: each body is scanned in a
@@ -108,7 +143,7 @@ pub(crate) fn build_edges(
         .build(&patterns) 
     {
         Ok(ac) => ac,
-        Err(_) => return out,
+        Err(e) => return Err(Error::Operation(format!("mention index: {e}"))),
     };
 
     let total = content_rows.len();
@@ -147,6 +182,8 @@ pub(crate) fn build_edges(
                 continue;
             }
             if seen.insert((cr.path.clone(), dst.clone())) {
+                budget_add(out.len(), 1, EDGE_BUDGET)?;
+                edge_bytes = budget_add(edge_bytes, cr.path.len() + dst.len() + "mention".len(), EDGE_BYTES_BUDGET)?;
                 out.push((cr.path.clone(), dst.clone(), "mention".to_string()));
             }
         }
@@ -162,50 +199,80 @@ pub(crate) fn build_edges(
         }
     }
 
-    out
+    Ok(out)
 }
 
-/// Apply a change of a SINGLE path to the indexes. Best-effort: errors are
-/// swallowed — this is background maintenance, and any drift is fixed by the
-/// next full rebuild.
-fn apply_change(app: &AppHandle, content_active: bool, path: &Path) {
-    if text_detect::is_ignored_path(path) {
-        return;
-    }
+/// Update one path atomically; an unreadable path is not a deleted path.
+fn apply_change(app: &AppHandle, content_active: bool, path: &Path) -> Result<()> {
+    if text_detect::is_ignored_path(path) { return Ok(()); }
     let state = app.state::<AppState>();
     let pstr = path.to_string_lossy().into_owned();
-    if path.exists() {
-        if let Some(row) = build_row(path) {
-            let text_file = !row.is_dir && text_detect::is_text(path, row.size);
-            if let Ok(conn) = state.db() {
-                let _ = file_index::upsert_one(&conn, &row);
-            }
-            if content_active && text_file && let Ok(bytes) = std::fs::read(path) {
-                let body = String::from_utf8_lossy(&bytes).into_owned();
-                if let Ok(conn) = state.db() {
-                    let _ = content_index::ensure_table(&conn);
-                    let _ = content_index::upsert_one(&conn, &pstr, &body);
-                    // Incrementally update only the explicit outgoing edges
-                    // (the mention layer is rebuilt on a full reindex).
-                    // No known_paths set available here — resolve() falls
-                    // back to fs::metadata for each candidate.
-                    let edges = explicit_out_edges(&pstr, &body, None);
-                    let _ = edges::replace_derived_for_src(&conn, &pstr, &edges);
-                }
-            }
-        }
-    } else if let Ok(conn) = state.db() {
-        let _ = file_index::delete_path(&conn, &pstr);
-        let _ = edges::purge(&conn, &pstr);
-        if content_active {
-            let _ = content_index::delete_path(&conn, &pstr);
-        }
+    let row = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Some(build_row(path).ok_or_else(|| Error::Operation(format!("cannot index metadata: {}", path.display())))?),
+        Ok(_) => return Err(Error::Operation(format!("non-regular path changed; full rescan required: {}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if row.as_ref().is_some_and(|r| r.is_dir) {
+        return Err(Error::Operation("path became a directory; full rescan required".into()));
     }
+    let body = if let Some(r) = &row {
+        if content_active && !r.is_dir && text_detect::is_text(path, r.size)? { Some(read_body(path)?) } else { None }
+    } else { None };
+    let derived = match &body {
+        Some(b) => explicit_out_edges(&pstr, b, None)?,
+        None => Vec::new(),
+    };
+    let mut conn = state.db()?;
+    publish_change(&mut conn, &pstr, row.as_ref(), body.as_deref(), &derived)
+}
+
+/// The old body is removed even when the file is no longer eligible for FTS.
+/// A name-only watcher invalidates old content for changed files, not user links.
+fn publish_change(conn: &mut rusqlite::Connection, path: &str, row: Option<&IndexRow>,
+                  body: Option<&str>, derived: &[(String, String)]) -> Result<()> {
+    let tx = conn.transaction()?;
+    content_index::ensure_table(&tx)?;
+    if let Some(row) = row {
+        file_index::delete_path(&tx, path)?;
+        file_index::upsert_one(&tx, row)?;
+        content_index::delete_path(&tx, path)?;
+        if let Some(body) = body { content_index::upsert_one(&tx, path, body)?; }
+        edges::replace_derived_for_src(&tx, path, derived)?;
+    } else {
+        file_index::delete_path(&tx, path)?;
+        edges::purge_derived(&tx, path)?;
+        content_index::delete_path(&tx, path)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Full (re)build of the root index — runs in the background.
 pub(crate) fn build_all(app: &AppHandle, root: &str, content: bool) -> Result<()> {
+    let _gate = index_gate()?;
     let state = app.state::<AppState>();
+    let (active, effective_content) = {
+        let info = state.index_info()?;
+        let active = info.root.as_deref() == Some(root);
+        (active, content || (active && info.content_active))
+    };
+    let result = build_all_locked(app, root, effective_content);
+    if active {
+        let mut info = state.index_info()?;
+        if result.is_err() { info.dirty = true; }
+        else if !info.dirty { info.content_active = effective_content; }
+        // A dirty watcher still requires start_index to reattach it.
+    }
+    result
+}
+
+fn build_all_locked(app: &AppHandle, root: &str, content: bool) -> Result<()> {
+    if !Path::new(root).is_dir() { return Err(Error::NotADirectory(root.into())); }
+    let state = app.state::<AppState>();
+    let mut body_bytes = 0usize;
+    let mut path_bytes = 0usize;
+    let mut keys = HashSet::new();
     let mut rows: Vec<IndexRow> = Vec::new();
     let mut content_rows: Vec<content_index::ContentRow> = Vec::new();
     let mut since_emit = 0usize;
@@ -213,22 +280,26 @@ pub(crate) fn build_all(app: &AppHandle, root: &str, content: bool) -> Result<()
         .min_depth(1)
         .into_iter()
         .filter_entry(|e| !text_detect::is_ignored_dir(e))
-        .filter_map(|e| e.ok())
     {
+        let entry = entry.map_err(|e| Error::Operation(format!("index scan incomplete: {e}")))?;
         if rows.len() >= SCAN_LIMIT {
-            break;
+            return Err(Error::Operation(format!("index scan exceeds {SCAN_LIMIT} entries; previous index retained")));
         }
         let path = entry.path();
-        if let Some(row) = build_row(path) {
+        {
+            let row = build_row(path).ok_or_else(|| Error::Operation(format!("cannot index metadata: {}", path.display())))?;
             if content
+                && entry.file_type().is_file()
                 && !row.is_dir
-                && text_detect::is_text(path, row.size)
-                && let Ok(bytes) = std::fs::read(path)
+                && text_detect::is_text(path, row.size)?
             {
-                content_rows.push(content_index::ContentRow {
-                    path: row.path.clone(),
-                    body: String::from_utf8_lossy(&bytes).into_owned(),
-                });
+                let body = read_body(path)?;
+                body_bytes = budget_add(body_bytes, body.len(), CONTENT_BUDGET)?;
+                content_rows.push(content_index::ContentRow { path: row.path.clone(), body });
+            }
+            path_bytes = budget_add(path_bytes, row.path.len() + row.name.len(), PATH_BUDGET)?;
+            if !keys.insert(crate::index::path_key::normalize(&row.path)) {
+                return Err(Error::Operation(format!("ambiguous index path: {}", row.path)));
             }
             rows.push(row);
             // Live progress for the UI.
@@ -242,11 +313,7 @@ pub(crate) fn build_all(app: &AppHandle, root: &str, content: bool) -> Result<()
             }
         }
     }
-    {
-        let mut conn = state.db()?;
-        file_index::replace_subtree(&mut conn, root, &rows)?;
-    }
-    if content {
+    let derived = if content {
         // Building edges can take noticeable time — a separate UI phase;
         // build_edges emits incremental progress internally.
         let _ = app.emit(
@@ -254,16 +321,105 @@ pub(crate) fn build_all(app: &AppHandle, root: &str, content: bool) -> Result<()
             serde_json::json!({ "root": root, "count": 0, "total": content_rows.len(), "phase": "relations" }),
         );
         // Content + link edges are built from the same read bodies.
-        let edges = build_edges(app, root, &content_rows, &rows);
-        let mut conn = state.db()?;
-        content_index::ensure_table(&conn)?;
-        content_index::replace_subtree(&mut conn, root, &content_rows)?;
-        edges::replace_derived_subtree(&mut conn, root, &edges)?;
+        Some(build_edges(app, root, &content_rows, &rows)?)
+    } else { None };
+    let mut conn = state.db()?;
+    publish_index(&mut conn, root, &rows, derived.as_ref().map(|edges| (content_rows.as_slice(), edges.as_slice())))
+}
+
+/// Publish one complete scan as one SQLite transaction. No reader can see
+/// file names from the new generation together with content from a failed
+/// generation. A name-only build intentionally does not replace content.
+fn publish_index(
+    conn: &mut rusqlite::Connection, root: &str, rows: &[IndexRow],
+    content: Option<(&[content_index::ContentRow], &[(String,String,String)])>,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    file_index::replace_subtree_in_transaction(&tx, root, rows)?;
+    if let Some((bodies, derived)) = content {
+        content_index::ensure_table(&tx)?;
+        content_index::replace_subtree_in_transaction(&tx, root, bodies)?;
+        edges::replace_derived_subtree_in_transaction(&tx, root, derived)?;
     }
+    tx.commit()?;
     Ok(())
 }
 
+fn publish_build_result(app: &AppHandle, root: &str, content: bool) -> Result<()> {
+    let _gate = index_gate()?;
+    let result = build_all_locked(app, root, content);
+    let state = app.state::<AppState>();
+    state.index_info()?.dirty = result.is_err();
+    match &result {
+        Ok(()) => {
+            let _ = app.emit("index:ready", root);
+            if content { let _ = app.emit("index:content-ready", root); }
+        }
+        Err(error) => { let _ = app.emit("index:error", serde_json::json!({"root": root, "error": error.to_string()})); }
+    }
+    result
+}
+
+/// A bounded queue keeps the native watcher callback non-blocking during a scan.
+/// If notifications are lost or a directory moved in, require a fresh scan.
+fn watch_updates(app: AppHandle, root: String, generation: u64,
+                 rx: mpsc::Receiver<notify::Result<Event>>, overflow: Arc<AtomicBool>) {
+    loop {
+        let event = match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Ok(event) => Some(event),
+            Err(mpsc::RecvTimeoutError::Timeout) if overflow.load(Ordering::Acquire) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let result = (|| -> Result<()> {
+            let _gate = index_gate()?;
+            let state = app.state::<AppState>();
+            let content_active = {
+                let info = state.index_info()?;
+                if info.watch_generation != generation || info.root.as_deref() != Some(root.as_str()) {
+                    overflow.store(false, Ordering::Release);
+                    return Ok(()); // event from a replaced watcher
+                }
+                if info.dirty {
+                    overflow.store(false, Ordering::Release);
+                    return Ok(()); // a full scan is needed first
+                }
+                info.content_active
+            };
+            let update = (|| -> Result<()> {
+                if overflow.swap(false, Ordering::AcqRel) {
+                    return Err(Error::Operation("watcher queue overflow; full rescan required".into()));
+                }
+                let Some(event) = event else { return Ok(()); };
+                let ev = event.map_err(|e| Error::Operation(e.to_string()))?;
+                if ev.need_rescan() { return Err(Error::Operation("watcher requires full rescan".into())); }
+                for p in &ev.paths {
+                    if text_detect::is_ignored_path(p) { continue; }
+                    if p.is_dir() {
+                        // Updating just the directory row would miss moved-in descendants.
+                        return Err(Error::Operation("directory changed; full rescan required".into()));
+                    }
+                    apply_change(&app, content_active, p)?;
+                }
+                Ok(())
+            })();
+            match update {
+                Ok(()) => { let _ = app.emit("index:changed", ()); }
+                Err(error) => {
+                    state.index_info()?.dirty = true;
+                    let _ = app.emit("index:error", serde_json::json!({"root": root, "error": error.to_string()}));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = app.emit("index:error", serde_json::json!({"root": root, "error": error.to_string()}));
+        }
+    }
+}
+
 /// The index (re)build strategy when `start_index` is called for a root.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 enum IndexPlan {
     /// Full build: a new root, a force, or content requested for the first time.
@@ -276,6 +432,7 @@ enum IndexPlan {
 ///
 /// IMPORTANT: reopening the same root is ALWAYS a rescan, with no incremental
 /// "fast path". USN Journal sync is disabled in 0.1. See indexer/usn_journal.rs.
+#[cfg(test)]
 fn plan_index(root_changed: bool, force: bool, need_content_build: bool) -> IndexPlan {
     if root_changed || force || need_content_build {
         IndexPlan::FullBuild
@@ -284,12 +441,11 @@ fn plan_index(root_changed: bool, force: bool, need_content_build: bool) -> Inde
     }
 }
 
-/// Start/update the live index of a root: background build + a recursive
-/// watcher that keeps the indexes fresh in a targeted way. Idempotent.
+/// Start/update the live index of a root. Resolve the IPC command only after
+/// watcher registration and a successful full build on the blocking pool.
 #[tauri::command]
 pub async fn start_index(
     app: AppHandle,
-    state: State<'_, AppState>,
     root: String,
     content: bool,
     force: bool,
@@ -298,68 +454,63 @@ pub async fn start_index(
         return Ok(());
     }
 
-    let (root_changed, need_content_build, content_active) = {
-        let mut info = state.index_info()?;
-        let was_content = info.content_active;
-        if content {
-            info.content_active = true;
+    // Serialize watcher replacement, but never drop a watcher under INDEX_GATE:
+    // its callback may be waiting for that very gate.
+    let request = START_REQUEST.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        let _start = START_GATE.lock().map_err(|_| Error::Operation("index start lock poisoned".into()))?;
+        if START_REQUEST.load(Ordering::SeqCst) != request {
+            return Err(Error::Operation("index request superseded".into()));
         }
-        let changed = info.root.as_deref() != Some(root.as_str());
-        info.root = Some(root.clone());
-        (changed, content && !was_content, info.content_active)
-    };
-    
-    let app2 = app.clone();
-    let root2 = root.clone();
-    match plan_index(root_changed, force, need_content_build) {
-        IndexPlan::FullBuild => {
-            // build_all is a synchronous blocking walk + transactions: spawn_blocking
-            // so we do not occupy an async-runtime worker for the whole index build.
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = build_all(&app2, &root2, content);
-                let _ = app2.emit("index:ready", &root2);
-            });
-        }
-        IndexPlan::Rescan => {
-            // Same root, not a force: rebuild file_index AND content+edges when
-            // the content index is active. Previously this was `content: false`,
-            // which meant derived edges (links/mentions) were never refreshed on
-            // a rescan — the graph showed stale or no relationships.
-            tauri::async_runtime::spawn_blocking(move || {
-                let _ = build_all(&app2, &root2, content_active);
-                let _ = app2.emit("index:ready", &root2);
-            });
-        }
-    }
-
-    // (Re)start the recursive watcher on the root.
-    if root_changed || force {
-        let app3 = app.clone();
-        let mut watcher =
-            recommended_watcher(move |res: notify::Result<Event>| {
-                if let Ok(ev) = res {
-                    if ev.paths.is_empty() {
-                        return;
-                    }
-                    let content_active = app3
-                        .state::<AppState>()
-                        .index_info
-                        .lock()
-                        .map(|i| i.content_active)
-                        .unwrap_or(false);
-                    for p in &ev.paths {
-                        apply_change(&app3, content_active, p);
-                    }
-                    let _ = app3.emit("index:changed", ());
+        let state = app.state::<AppState>();
+        let (root_changed, content_active, was_dirty) = {
+            let info = state.index_info()?;
+            let changed = info.root.as_deref() != Some(root.as_str());
+            (changed, content || (!changed && info.content_active), info.dirty)
+        };
+        let needs_watcher = root_changed || force || was_dirty || state.index_watcher()?.is_none();
+        if needs_watcher {
+            let generation = WATCH_GENERATION.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = mpsc::sync_channel(WATCH_QUEUE);
+            let overflow = Arc::new(AtomicBool::new(false));
+            let callback_overflow = overflow.clone();
+            let mut watcher = recommended_watcher(move |res: notify::Result<Event>| {
+                if let Ok(ev) = &res {
+                    if matches!(&ev.kind, notify::EventKind::Access(_)) && !ev.need_rescan() { return; }
                 }
-            })
-            .map_err(|e| Error::Operation(e.to_string()))?;
-        watcher
-            .watch(Path::new(&root), RecursiveMode::Recursive)
-            .map_err(|e| Error::Operation(e.to_string()))?;
-        *state.index_watcher()? = Some(watcher);
-    }
-
+                if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(res) {
+                    callback_overflow.store(true, Ordering::Release);
+                }
+            }).map_err(|e| Error::Operation(e.to_string()))?;
+            watcher.watch(Path::new(&root), RecursiveMode::Recursive)
+                .map_err(|e| Error::Operation(e.to_string()))?;
+            let worker_app = app.clone();
+            let worker_root = root.clone();
+            // Activate the watcher before scanning. Early events are covered
+            // by the scan; events during the scan wait in the bounded queue.
+            let old = {
+                let _gate = index_gate()?;
+                std::thread::Builder::new().name("patina-index-watch".into())
+                    .spawn(move || watch_updates(worker_app, worker_root, generation, rx, overflow))?;
+                {
+                    let mut info = state.index_info()?;
+                    info.root = Some(root.clone());
+                    info.content_active = content_active;
+                    info.watch_generation = generation;
+                    info.dirty = true;
+                }
+                state.index_watcher()?.replace(watcher)
+            };
+            // Do not drop a native watcher under the index gate.
+            drop(old);
+        } else {
+            let _gate = index_gate()?;
+            let mut info = state.index_info()?;
+            info.content_active = content_active;
+            info.dirty = true;
+        }
+        publish_build_result(&app, &root, content_active)
+    }).await.map_err(|e| Error::Operation(format!("start_index interrupted: {e}")))??;
     Ok(())
 }
 
@@ -389,6 +540,83 @@ fn ext_lower(path: &str) -> String {
 mod tests {
     use super::{plan_index, IndexPlan};
     use crate::index::text_detect::sample_looks_textual;
+
+    #[test]
+    fn release02_budget_rejects_overflow_and_excess() {
+        assert_eq!(super::budget_add(4, 6, 10).unwrap(), 10);
+        assert!(super::budget_add(4, 7, 10).is_err());
+        assert!(super::budget_add(usize::MAX, 1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn release02_incremental_update_removes_stale_body_and_keeps_manual_edges() {
+        use super::{publish_change, IndexRow};
+        use crate::index::path_key::normalize;
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../index/schema/0004_relationships.sql")).unwrap();
+        conn.execute_batch(include_str!("../index/schema/0005_file_index.sql")).unwrap();
+        conn.execute_batch(include_str!("../index/schema/0006_file_edges.sql")).unwrap();
+        let path = normalize("root/file.txt");
+        let row = IndexRow {path:path.clone(),name:"file.txt".into(),is_dir:false,size:1,mtime:None,ext:None};
+        publish_change(&mut conn, &path, Some(&row), Some("obsolete"), &[("peer".into(), "link".into())]).unwrap();
+        conn.execute("INSERT INTO file_edges(src,dst,kind) VALUES (?1,'peer','manual')", [&path]).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_update BEFORE DELETE ON file_edges WHEN OLD.kind='link' BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+        assert!(publish_change(&mut conn, &path, Some(&row), None, &[]).is_err());
+        assert_eq!(conn.query_row("SELECT count(*) FROM content_fts", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_edges WHERE kind='link'", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_index", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        conn.execute_batch("DROP TRIGGER reject_update").unwrap();
+        publish_change(&mut conn, &path, Some(&row), None, &[]).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM content_fts", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_edges WHERE kind='link'", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_edges WHERE kind='manual'", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_index", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn release02_reader_rejects_grown_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.txt");
+        std::fs::File::create(&path).unwrap().set_len(crate::index::text_detect::MAX_FILE + 1).unwrap();
+        assert!(super::read_body(&path).is_err());
+    }
+
+    #[test]
+    fn atomic_index_publish_rolls_back_all_tables() {
+        use super::{publish_index, IndexRow, content_index};
+        use crate::index::path_key::normalize;
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../index/schema/0004_relationships.sql")).unwrap();
+        conn.execute_batch(include_str!("../index/schema/0005_file_index.sql")).unwrap();
+        conn.execute_batch(include_str!("../index/schema/0006_file_edges.sql")).unwrap();
+        let root = "root";
+        let old = normalize("root/old.txt");
+        let new = normalize("root/new.txt");
+        let row = |path: &str| IndexRow {path:path.into(),name:path.into(),is_dir:false,size:1,mtime:None,ext:None};
+        let body = |path: &str| content_index::ContentRow {path:path.into(),body:path.into()};
+        publish_index(&mut conn,root,&[row(&old)],Some((&[body(&old)],&[(old.clone(),"peer".into(),"link".into())]))).unwrap();
+        conn.execute("INSERT INTO file_edges(src,dst,kind) VALUES (?1,'peer','manual')",[&old]).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_edges BEFORE INSERT ON file_edges WHEN NEW.kind='link' BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+        assert!(publish_index(&mut conn,root,&[row(&new)],Some((&[body(&new)],&[(new.clone(),"peer".into(),"link".into())]))).is_err());
+        for table in ["file_index","content_fts"] {
+            let path: String = conn.query_row(&format!("SELECT path FROM {table}"),[],|r|r.get(0)).unwrap();
+            assert_eq!(path,old);
+            assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        }
+        let src: String = conn.query_row("SELECT src FROM file_edges WHERE kind='link'",[],|r|r.get(0)).unwrap();
+        assert_eq!(src,old);
+        conn.execute_batch("DROP TRIGGER reject_edges").unwrap();
+        publish_index(&mut conn,root,&[row(&new)],Some((&[body(&new)],&[(new.clone(),"peer".into(),"link".into())]))).unwrap();
+        let src: String = conn.query_row("SELECT src FROM file_edges WHERE kind='link'",[],|r|r.get(0)).unwrap();
+        assert_eq!(src,new);
+        for table in ["file_index","content_fts"] {
+            let path: String = conn.query_row(&format!("SELECT path FROM {table}"),[],|r|r.get(0)).unwrap();
+            assert_eq!(path,new);
+            assert_eq!(conn.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        }
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_edges WHERE kind='link'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(conn.query_row("SELECT count(*) FROM file_edges WHERE kind='manual'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
 
     #[test]
     fn sample_looks_textual_separates_text_from_binary() {

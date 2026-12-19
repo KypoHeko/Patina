@@ -200,6 +200,10 @@ if (_restored) {
 // --- Live index: auto-refresh on external file changes ---
 let _watchTimer = null;
 let _pendingDirs = new Set();
+onEvent('fs:watch-error', (error) => {
+  console.warn('Folder watcher failed:', error);
+  bus.emit('shortcut:hint', { text: `Folder watcher failed: ${error}`, type: 'error' });
+});
 onEvent('fs:external-change', (dirs) => {
   (dirs || []).forEach((d) => _pendingDirs.add(d));
   if (_watchTimer) return;
@@ -223,7 +227,11 @@ store.subscribe((state) => {
   const key = dirs.join('|');
   if (key === _watchedKey) return;
   _watchedKey = key;
-  setWatch(dirs).catch(() => {});
+  setWatch(dirs).catch((error) => {
+    if (_watchedKey === key) _watchedKey = '';
+    console.warn('Folder watcher failed:', error);
+    bus.emit('shortcut:hint', { text: `Folder watcher failed: ${error}`, type: 'error' });
+  });
 });
 
 // --- Persist open tabs across restarts (debounced) ---

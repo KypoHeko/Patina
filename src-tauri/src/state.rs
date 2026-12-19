@@ -20,6 +20,8 @@ use crate::error::{Error, Result};
 pub struct IndexState {
     pub root: Option<String>,
     pub content_active: bool,
+    pub watch_generation: u64,
+    pub dirty: bool,
 }
 
 pub struct AppState {
@@ -67,6 +69,16 @@ impl AppState {
         self.db()
     }
 
+    /// Do not silently search a known stale active index.
+    pub fn require_current_index(&self, root: &str, content: bool) -> Result<()> {
+        let info = self.index_info()?;
+        if info.root.as_deref().is_some_and(|active| crate::index::path_key::normalize(active) == crate::index::path_key::normalize(root))
+            && (info.dirty || (content && !info.content_active)) {
+            return Err(Error::Operation("index is not current; full rescan required".into()));
+        }
+        Ok(())
+    }
+
     pub fn watcher(&self) -> Result<MutexGuard<'_, Option<RecommendedWatcher>>> {
         self.watcher
             .lock()
@@ -84,4 +96,52 @@ impl AppState {
             .lock()
             .map_err(|_| Error::Operation("index_watcher lock poisoned".into()))
     }
+}
+
+/// Hold an exclusive Windows file handle for the entire application lifetime.
+/// The file is intentionally not deleted: a stale name after a crash is harmless.
+/// Windows releases the handle even if the process terminates abnormally.
+pub struct StorageLock { _file: std::fs::File }
+
+pub fn lock_storage(dir: &std::path::Path) -> Result<StorageLock> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let file = options.open(dir.join("patina.instance.lock"))
+        .map_err(|e| Error::Operation(format!("Cannot acquire Patina storage lock (another instance may be running): {e}")))?;
+    #[cfg(not(windows))]
+    file.try_lock().map_err(|e| Error::Operation(format!("Cannot acquire Patina storage lock: {e}")))?;
+    Ok(StorageLock { _file: file })
+}
+
+#[cfg(test)]
+#[test]
+fn release01_storage_lock_is_exclusive_and_reusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = lock_storage(dir.path()).unwrap();
+    assert!(lock_storage(dir.path()).is_err());
+    drop(first);
+    assert!(lock_storage(dir.path()).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn release02_dirty_active_index_refuses_search() {
+    let conn = Connection::open_in_memory().unwrap();
+    let state = AppState::new(conn, PathBuf::new(), PathBuf::new());
+    {
+        let mut info = state.index_info().unwrap();
+        info.root = Some("root".into());
+        info.dirty = true;
+    }
+    assert!(state.require_current_index("root", false).is_err());
+    state.index_info().unwrap().dirty = false;
+    assert!(state.require_current_index("root", false).is_ok());
+    assert!(state.require_current_index("root", true).is_err());
+    state.index_info().unwrap().content_active = true;
+    assert!(state.require_current_index("root", true).is_ok());
 }

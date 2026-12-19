@@ -63,8 +63,8 @@ pub fn delete_to_recycle_bin(paths: &[String]) -> Result<()> {
         CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{
-        FileOperation, IFileOperation, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-        FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+        FileOperation, IFileOperation, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING,
+        FOFX_RECYCLEONDELETE,
     };
 
     unsafe {
@@ -82,11 +82,9 @@ pub fn delete_to_recycle_bin(paths: &[String]) -> Result<()> {
                     .map_err(|e| Error::Operation(format!("CoCreateInstance IFileOperation: {e}")))?;
 
             op.SetOperationFlags(
-                FOF_ALLOWUNDO       // To the Trash, not permanently
-                | FOF_NOCONFIRMATION // Do not ask for confirmation
-                | FOF_NOERRORUI      // Do not show error dialogs
-                | FOF_SILENT         // No progress bar
-                | FOF_WANTNUKEWARNING, // Warn if the file is too big for the Trash
+                FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING,
+                // Keep Shell confirmation/error UI available, especially if
+                // recycling is unavailable. Do not silently force deletion.
             )
             .map_err(|e| Error::Operation(format!("SetOperationFlags: {e}")))?;
 
@@ -102,9 +100,20 @@ pub fn delete_to_recycle_bin(paths: &[String]) -> Result<()> {
                     .map_err(|e| Error::Operation(format!("DeleteItem({path_str}): {e}")))?;
             }
 
-            op.PerformOperations()
-                .map_err(|e| Error::Operation(format!("PerformOperations: {e}")))?;
-
+            let performed = op.PerformOperations();
+            // Microsoft requires this query even when PerformOperations fails.
+            let aborted = op.GetAnyOperationsAborted();
+            performed.map_err(|e| Error::Operation(format!(
+                "PerformOperations: {e}; deletion may be partial"
+            )))?;
+            let aborted = aborted.map_err(|e| Error::Operation(format!(
+                "GetAnyOperationsAborted: {e}; deletion outcome uncertain"
+            )))?;
+            if aborted.as_bool() {
+                return Err(Error::Operation(
+                    "deletion cancelled or incomplete; some entries may have been removed".into(),
+                ));
+            }
             Ok(())
         // `op` drops here (releases IFileOperation), then `_com` drops
         // (CoUninitialize) — the required order.
