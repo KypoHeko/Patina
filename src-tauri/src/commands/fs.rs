@@ -91,6 +91,34 @@ pub async fn register_file_identity(app: AppHandle, path: String) -> Result<crat
     .map_err(|e| Error::Operation(format!("identity registration interrupted: {e}")))?
 }
 
+/// Explicit reconciliation only. The frontend must obtain user confirmation;
+/// matching IDs alone do not prove historical continuity (IDs can be reused).
+#[tauri::command]
+pub async fn reconcile_file_identity(
+    app: AppHandle, old_path: String, new_path: String, expected_identity_id: String,
+) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = expected_identity_id.parse::<i64>()
+            .map_err(|_| Error::Operation("invalid expected identity ID".into()))?;
+        if !Path::new(&old_path).is_absolute() || !Path::new(&new_path).is_absolute() {
+            return Err(Error::InvalidPath("reconciliation requires absolute paths".into()));
+        }
+        let state = app.state::<AppState>();
+        let mut conn = state.db()?;
+        let native = crate::platform::identity::observe(Path::new(&new_path))?;
+        verify_move(&old_path, &new_path)?;
+        // Repeat the destination observation after checking the old location.
+        if native != crate::platform::identity::observe(Path::new(&new_path))? {
+            return Err(Error::Operation("destination changed during reconciliation".into()));
+        }
+        crate::index::identity_registry::reconcile_location(
+            &mut conn, &old_path, &new_path, id, &native,
+        )
+    })
+    .await
+    .map_err(|e| Error::Operation(format!("identity reconciliation interrupted: {e}")))?
+}
+
 /// Read-only inventory; no ownership assignment is performed.
 #[tauri::command]
 pub async fn metadata_identity_inventory(app: AppHandle) -> Result<crate::index::metadata_identity::MetadataInventory> {

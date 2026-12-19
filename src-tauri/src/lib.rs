@@ -35,6 +35,7 @@ pub fn run() {
             commands::fs::list_dir,
             commands::fs::observe_file_identity,
             commands::fs::register_file_identity,
+            commands::fs::reconcile_file_identity,
             commands::fs::metadata_identity_inventory,
             commands::fs::home_dir,
             commands::fs::copy_entries,

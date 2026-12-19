@@ -55,6 +55,40 @@ pub fn record(conn: &mut Connection, path: &str, native: &NativeFileIdentity) ->
     Ok(RegistryObservation { status, identity_id: identity_id.map(|id| id.to_string()), candidate_id: candidate_id.map(|id| id.to_string()) })
 }
 
+/// Explicitly confirmed relocation of a registered object. The caller must
+/// observe the destination and establish that the old location is absent.
+/// No legacy metadata is moved: the registry is still provisional.
+pub fn reconcile_location(
+    conn: &mut Connection, old: &str, new: &str, expected_id: i64,
+    native: &NativeFileIdentity,
+) -> Result<()> {
+    if old.is_empty() || new.is_empty() || old == new || expected_id <= 0
+        || !valid_hex(&native.volume_serial, 16) || !valid_hex(&native.file_id, 32)
+    {
+        return Err(Error::Operation("invalid relocation observation".into()));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let owner: Option<i64> = tx.query_row(
+        "SELECT l.identity_id FROM file_locations l JOIN native_observations n ON n.identity_id = l.identity_id WHERE l.path = ?1 AND n.volume_serial = ?2 AND n.file_id = ?3",
+        params![old, native.volume_serial, native.file_id], |r| r.get(0),
+    ).optional()?;
+    if owner != Some(expected_id) {
+        return Err(Error::Operation("relocation identity no longer matches".into()));
+    }
+    let occupied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM file_locations WHERE path = ?1)", [new], |r| r.get(0),
+    )?;
+    if occupied {
+        return Err(Error::Operation("destination already registered; reconciliation refused".into()));
+    }
+    tx.execute(
+        "UPDATE file_locations SET path = ?1, last_seen = CAST(strftime('%s','now') AS INTEGER) WHERE path = ?2 AND identity_id = ?3",
+        params![new, old, expected_id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod identity_registry_tests {
     use super::*;
@@ -116,5 +150,35 @@ mod identity_registry_tests {
         let mut conn = fixture();
         assert!(record(&mut conn, "C:/a", &native(0)).is_err());
         assert_eq!(count(&conn, "file_identities"), 0);
+    }
+    #[test]
+    fn reconciliation_moves_only_location() {
+        let mut conn = fixture();
+        let first = record(&mut conn, "C:/a", &native(1)).unwrap();
+        let id = first.identity_id.unwrap().parse().unwrap();
+        reconcile_location(&mut conn, "C:/a", "C:/b", id, &native(1)).unwrap();
+        assert_eq!(record(&mut conn, "C:/b", &native(1)).unwrap().status, "observed");
+        assert_eq!(record(&mut conn, "C:/a", &native(2)).unwrap().status, "registered");
+        assert_eq!(count(&conn, "file_identities"), 2);
+    }
+    #[test]
+    fn reconciliation_rejects_stale_identity_and_occupied_destination() {
+        let mut conn = fixture();
+        let id = record(&mut conn, "C:/a", &native(1)).unwrap().identity_id.unwrap().parse().unwrap();
+        record(&mut conn, "C:/b", &native(2)).unwrap();
+        assert!(reconcile_location(&mut conn, "C:/a", "C:/b", id, &native(1)).is_err());
+        assert!(reconcile_location(&mut conn, "C:/a", "C:/c", id, &native(2)).is_err());
+        assert!(reconcile_location(&mut conn, "C:/a", "C:/c", id + 1, &native(1)).is_err());
+        assert_eq!(record(&mut conn, "C:/a", &native(1)).unwrap().status, "observed");
+        assert_eq!(count(&conn, "file_locations"), 2);
+    }
+    #[test]
+    fn reconciliation_rolls_back_on_update_failure() {
+        let mut conn = fixture();
+        let id = record(&mut conn, "C:/a", &native(1)).unwrap().identity_id.unwrap().parse().unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_move BEFORE UPDATE OF path ON file_locations BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        assert!(reconcile_location(&mut conn, "C:/a", "C:/b", id, &native(1)).is_err());
+        assert_eq!(record(&mut conn, "C:/a", &native(1)).unwrap().status, "observed");
+        assert!(conn.is_autocommit());
     }
 }
