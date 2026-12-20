@@ -57,10 +57,17 @@ fn now_millis() -> i64 {
 fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path, path: &str) -> Result<()> {
     let meta = std::fs::metadata(path).map_err(Error::Io)?;
     if !meta.is_file() {
-        return Ok(());
+        return Err(Error::Operation("snapshot source is not a regular file".into()));
     }
 
     let file_size = meta.len();
+    let check_source = || -> Result<()> {
+        let after = std::fs::metadata(path)?;
+        if !after.is_file() || after.len() != file_size || after.modified().ok() != meta.modified().ok() {
+            return Err(Error::Operation("source changed during snapshot; retry".into()));
+        }
+        Ok(())
+    };
     let chunks_dir = versions_dir.join("chunks");
     let dicts_dir = version_compress::dicts_dir(versions_dir);
 
@@ -68,7 +75,7 @@ fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path,
         // ── zstd strategy ──
         // One disk pass: obtain both the hash (for CAS addressing and the
         // "did the file change" check) and the bytes (for compression) in one read.
-        let (hash, file_data) = hasher::hash_and_read(path).map_err(Error::Io)?;
+        let (hash, file_data) = hasher::hash_and_read(path, file_size).map_err(Error::Io)?;
 
         let size = file_data.len() as i64;
         let dict_id = {
@@ -115,6 +122,7 @@ fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path,
             let label = versions::next_label(&tx, path)?;
             versions::insert(&tx, path, now_millis(), size, &hash, &label, "zstd", actual_dict)?;
         }
+        check_source()?;
         tx.commit()?;
 
         // NOTE: dictionary training/retraining happens in one place —
@@ -141,6 +149,7 @@ fn do_snapshot(db: &std::sync::Mutex<rusqlite::Connection>, versions_dir: &Path,
             let id = versions::insert(&tx, path, now_millis(), file_size as i64, &hash, &label, "chunked", None)?;
             versions::insert_chunks(&tx, id, &chunks)?;
         }
+        check_source()?;
         tx.commit()?;
     }
 
@@ -745,6 +754,33 @@ mod cas_tests {
         assert!(do_restore(&db, &store, id).is_err());
         assert_eq!(std::fs::read(&src).unwrap(), b"keep me");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn failed_restore_io_is_not_success() {
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let data = b"data";
+        let hash = blake3::hash(data).to_hex().to_string();
+        let mut input = &data[..];
+        assert!(matches!(copy_verified(&mut input, &mut Full, 4, &hash),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull));
+    }
+
+    #[test]
+    fn missing_snapshot_source_does_not_create_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = database();
+        let source = tmp.path().join("gone");
+        let path = source.to_str().unwrap();
+        assert!(do_snapshot(&db, tmp.path(), path).is_err());
+        assert!(do_snapshot(&db, tmp.path(), tmp.path().to_str().unwrap()).is_err());
+        assert!(versions::list_for(&db.lock().unwrap(), path).unwrap().is_empty());
     }
 
     #[test]

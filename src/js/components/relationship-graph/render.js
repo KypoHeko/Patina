@@ -101,7 +101,8 @@ export const RenderMixin = {
     const c = this._counts;
     const cap = `${t('graph.limits') || 'scan limits'} — depth ${MAX_DEPTH} · files ${MAX_NODES.toLocaleString()}`;
     const now = `${t('graph.current') || 'current'} — depth ${c.depth} · files ${c.files}${c.truncated ? ' · ' + (t('graph.truncated') || 'truncated') : ''}`;
-    this._limitsEl.textContent = `${cap}\n${now}`;
+    const warning = c.depsFailed ? t('graph.unavailable') : c.depsPartial ? t('graph.partial') : '';
+    this._limitsEl.textContent = `${cap}\n${now}${warning ? ' · ' + warning : ''}`;
   },
 
   draw() {

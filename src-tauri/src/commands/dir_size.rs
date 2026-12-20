@@ -39,6 +39,9 @@ pub async fn compute_dir_sizes(app: AppHandle, root: String) -> Result<usize> {
     tauri::async_runtime::spawn_blocking(move || -> Result<usize> {
         let state = app.state::<AppState>();
 
+        if !std::fs::metadata(&root)?.is_dir() {
+            return Err(Error::NotADirectory(root));
+        }
         // Fresh recompute: drop the previous subtree aggregates so no rows remain
         // for directories that no longer exist.
         {
@@ -61,11 +64,10 @@ pub async fn compute_dir_sizes(app: AppHandle, root: String) -> Result<usize> {
             .into_iter()
             .filter_entry(|e| !e.file_type().is_symlink());
 
-        for entry in walker.filter_map(|e| e.ok()) {
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
+        // Never publish totals for an ancestor of an unreadable entry.
+        for item in walker {
+            let entry = item.map_err(|e| Error::Operation(format!("incomplete size scan: {e}")))?;
+            let meta = entry.metadata().map_err(|e| Error::Operation(format!("incomplete size scan: {e}")))?;
             let mtime = meta
                 .modified()
                 .ok()

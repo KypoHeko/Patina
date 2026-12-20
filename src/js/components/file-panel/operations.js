@@ -2,6 +2,7 @@
 // Mixed into FilePanel.prototype.
 
 import { deleteEntries, renameEntry, createFolder, listDir } from '../../api/fs.js';
+import { listing } from '../../lib/listing.js';
 import { updatePane } from '../../state/panes.js';
 import { t } from '../../lib/i18n.js';
 
@@ -36,11 +37,17 @@ export const OperationsMixin = {
       return;
     }
     const dir = pane.path;
+    const tabId = this.store.getState().activeTabId;
+    const current = () => this.store.getState().activeTabId === tabId &&
+      this._lastPane?.path === dir && this._lastPane.request === pane.request;
     try {
       const newPath = await createFolder(dir, t('panel.newFolderName'));
-      const entries = await listDir(dir);
-      updatePane(this.store, this.side, { entries, selected: [newPath] });
+      if (!current()) return;
+      const { entries, skipped } = listing(await listDir(dir));
+      if (!current()) return;
+      updatePane(this.store, this.side, { entries, skipped, selected: entries.some(e => e.path === newPath) ? [newPath] : [] });
       requestAnimationFrame(() => {
+        if (!current()) return;
         const idx = this._view.findIndex((e) => e.path === newPath);
         if (idx >= 0) {
           this._cursor = idx;

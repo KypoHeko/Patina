@@ -63,8 +63,9 @@ export class StatusBar extends Component {
 
     let sel = '';
     if (pane.selected.length) {
+      const selected = new Set(pane.selected);
       const bytes = pane.entries
-        .filter((e) => e.kind !== 'folder' && pane.selected.includes(e.path))
+        .filter((e) => e.kind !== 'folder' && selected.has(e.path))
         .reduce((s, e) => s + e.size, 0);
       sel = ` ${sep} <span class="status__sel">${t('status.selected', { n: pane.selected.length })} ${sep} ${formatSize(bytes)}</span>`;
     }
@@ -77,6 +78,7 @@ export class StatusBar extends Component {
 
     this.mount.innerHTML =
       `<div class="status__left">` +
+      (pane.skipped ? `<strong role="status">⚠ ${t('status.partial', { n: pane.skipped })}</strong>` : '') +
       `<span class="status__group status__group--path"><span class="status__ico">${ICON.folder}</span><span class="status__path">${escapeHtml(
         pane.path || '—',
       )}</span></span>` +

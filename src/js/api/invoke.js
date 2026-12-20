@@ -3,6 +3,14 @@
 
 const tauri = window.__TAURI__;
 
+// Opt-in, bounded and local. Keep only command names, outcomes and elapsed times.
+let samples;
+export function diagnostics(enabled) {
+  if (enabled === true) samples = [];
+  if (enabled === false) samples = undefined;
+  return samples?.map(row => ({ ...row })) ?? [];
+}
+
 if (!tauri) {
   console.warn('[patina] window.__TAURI__ is unavailable — the page is open outside a Tauri window.');
 }
@@ -18,7 +26,18 @@ export async function invoke(cmd, args = {}) {
     throw new Error('Tauri API unavailable. Run the app via `cargo tauri dev`.');
   }
   try {
-    return await tauri.core.invoke(cmd, args);
+    if (!samples) return await tauri.core.invoke(cmd, args);
+    const target = samples;
+    const start = performance.now();
+    let ok = false;
+    try {
+      const result = await tauri.core.invoke(cmd, args);
+      ok = true;
+      return result;
+    } finally {
+      if (target.length === 512) target.shift();
+      target.push({ cmd, ok, ms: performance.now() - start });
+    }
   } catch (err) {
     // Rust serializes the error into a string (see error.rs).
     const message = typeof err === 'string' ? err : err?.message ?? String(err);

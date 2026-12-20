@@ -7,7 +7,7 @@ use tauri::{AppHandle, Manager};
 use crate::error::{Error, Result};
 use crate::fs::lister;
 use crate::index::identity_tags;
-use crate::models::file::FileEntry;
+use crate::fs::lister::Listing;
 use crate::state::AppState;
 
 #[tauri::command]
@@ -58,14 +58,15 @@ pub async fn paths_for_tag(app: AppHandle, tag_id: String) -> Result<Vec<String>
 }
 
 #[tauri::command]
-pub async fn list_tag(app: AppHandle, tag_id: String) -> Result<Vec<FileEntry>> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<FileEntry>> {
+pub async fn list_tag(app: AppHandle, tag_id: String) -> Result<Listing> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<Listing> {
         let state = app.state::<AppState>();
         let paths = {
             let conn = state.db_read()?;
             identity_tags::visible_paths(&conn, &tag_id)?
         };
-        Ok(paths.iter().filter_map(|p| lister::entry_from_path(p)).collect())
+        let entries: Vec<_> = paths.iter().filter_map(|p| lister::entry_from_path(p)).collect();
+        Ok(Listing { skipped: paths.len() - entries.len(), entries })
     })
     .await
     .map_err(|e| Error::Operation(format!("tag listing interrupted: {e}")))?

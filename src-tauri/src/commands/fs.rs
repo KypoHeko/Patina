@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 
 use crate::fs::{lister, operations};
 use crate::index::{edges, tags, versions};
-use crate::models::file::FileEntry;
+use crate::fs::lister::Listing;
 use crate::state::AppState;
 
 /// Transfer all path-bound metadata in one transaction. The filesystem is
@@ -212,7 +212,7 @@ pub async fn metadata_identity_inventory(app: AppHandle) -> Result<crate::index:
 }
 
 #[tauri::command]
-pub async fn list_dir(path: String) -> Result<Vec<FileEntry>> {
+pub async fn list_dir(path: String) -> Result<Listing> {
     // Directory listing is blocking I/O. Offload to spawn_blocking so we do not
     // occupy the webview's main thread (otherwise panels "hang" during navigation).
     tauri::async_runtime::spawn_blocking(move || lister::list_dir(&path))

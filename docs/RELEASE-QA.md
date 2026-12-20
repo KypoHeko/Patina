@@ -39,3 +39,14 @@ A checked box requires recorded evidence, not merely a prepared patch. No unreso
 ## Rollback
 
 Close every instance. Back up the current data directory separately before restoring an earlier backup. Restore the entire pre-upgrade data directory (including DB, WAL if present, CAS and settings) in the isolated test environment; never combine files from incompatible backups. A Git revert or reinstall alone does not downgrade a SQLite schema. Keep user-created post-upgrade data separately and do not overwrite it blindly.
+
+## Stage I • 0.2.x validation record
+
+See [STABILITY.md](STABILITY.md) for reproduction and failure criteria. Evidence from
+the source overlay does not sign off a Windows release. Keep installer version 0.2.0.
+
+- [x] Manifest consistency on Linux with Node 24.
+- [x] Frontend suite including stale navigation, partial reads, failed size scans and IPC diagnostics.
+- [x] Disposable SQLite harness using project migrations, WAL rollback, SQLITE_FULL and invalid database detection.
+- [ ] Windows CI including Rust tests and installed NSIS smoke run. Attach workflow URL and commit.
+- [ ] Real 0.1 profile upgrade, crash during snapshot, physical device removal, full test volume, Windows 10/11 resource baseline. Attach individual results.

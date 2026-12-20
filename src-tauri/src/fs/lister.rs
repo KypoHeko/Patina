@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::models::file::{EntryKind, FileEntry};
 
 /// Build an entry from an arbitrary path (for virtual lists, e.g. by tag).
@@ -33,22 +33,30 @@ pub fn entry_from_path(path: &str) -> Option<FileEntry> {
     Some(FileEntry { name, path: path.to_string(), kind, size, modified, extension })
 }
 
-pub fn list_dir(path: &str) -> Result<Vec<FileEntry>> {
+#[derive(serde::Serialize)]
+pub struct Listing {
+    pub entries: Vec<FileEntry>,
+    pub skipped: usize,
+}
+
+pub fn list_dir(path: &str) -> Result<Listing> {
     let dir = Path::new(path);
-    if !dir.is_dir() {
-        return Err(Error::NotADirectory(path.to_string()));
-    }
+    // Preserve the OS error on an inaccessible root. Only individual failures
+    // are recoverable as a partial listing.
+    Ok(collect_entries(fs::read_dir(dir)?))
+}
 
-    let mut entries: Vec<FileEntry> = Vec::new();
-
-    for dirent in fs::read_dir(dir)? {
+fn collect_entries(items: impl Iterator<Item = std::io::Result<fs::DirEntry>>) -> Listing {
+    let mut entries = Vec::new();
+    let mut skipped = 0;
+    for dirent in items {
         let dirent = match dirent {
             Ok(d) => d,
-            Err(_) => continue,
+            Err(_) => { skipped += 1; continue; }
         };
         let meta = match dirent.metadata() {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(_) => { skipped += 1; continue; }
         };
 
         let full = dirent.path();
@@ -82,5 +90,24 @@ pub fn list_dir(path: &str) -> Result<Vec<FileEntry>> {
     // Sorting is not done here: the single source of truth is the front end
     // (sortedEntries: folders above files + the active column). Double sorting
     // was wasted work on every directory listing.
-    Ok(entries)
+    Listing { entries, skipped }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn distinguishes_empty_partial_and_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.to_str().unwrap();
+        assert_eq!(list_dir(path).unwrap().skipped, 0);
+        fs::write(tmp.path().join("visible"), b"ok").unwrap();
+        let fault = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let result = collect_entries(std::iter::once(fault).chain(fs::read_dir(path).unwrap()));
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.entries[0].name, "visible");
+        tmp.close().unwrap();
+        assert!(list_dir(path).is_err());
+    }
 }

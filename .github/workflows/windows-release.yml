@@ -1,10 +1,10 @@
 name: Windows release validation
 on:
   push:
-    branches: [stabilization/0.2, main]
+    branches: [stabilization/0.2, stabilization/0.2.x, main]
     tags: ['v0.2.0-rc.*', 'v0.2.0']
   pull_request:
-    branches: [stabilization/0.2, main]
+    branches: [stabilization/0.2, stabilization/0.2.x, main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,6 +38,7 @@ jobs:
           npm ci
           npm run verify:release
           npm test
+          node scripts/stability.mjs
       - name: Backend tests
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -65,6 +66,10 @@ jobs:
           }
           git diff --exit-code
           if (git status --porcelain) { throw 'Unexpected changes after build' }
+      - name: Smoke test installed build on disposable runner
+        env:
+          PATINA_RUNNER: ${{ runner.environment }}
+        run: ./scripts/windows-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: Patina-Windows-x64-${{ github.sha }}

@@ -52,6 +52,13 @@ fn run_migrations(conn: &Connection) -> Result<()> {
     if version > MIGRATIONS.len() {
         return Err(Error::Operation(format!("Database schema {version} is newer than supported schema {}. Use a newer Patina.", MIGRATIONS.len())));
     }
+    // Check an existing store before applying DDL, without a full scan on every launch.
+    if version > 0 && version < MIGRATIONS.len() {
+        let status: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if status != "ok" {
+            return Err(Error::Operation(format!("database check failed before upgrade: {status}")));
+        }
+    }
     while version < MIGRATIONS.len() {
         // Atomicity: the migration's DDL and the PRAGMA user_version update must
         // land in the SAME transaction. Otherwise a crash between COMMIT and the

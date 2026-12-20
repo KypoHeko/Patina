@@ -27,6 +27,7 @@ export const STRINGS = {
     'topbar.lang': 'Язык интерфейса',
 
     // Status bar
+    'status.partial': 'Неполный список, пропущено {n}',
     'status.selected': '{n} выделено',
     'status.folders': '{n} папок',
     'status.files': '{n} файлов',
@@ -162,7 +163,11 @@ export const STRINGS = {
     'graph.gitignore.title': 'Учитывать .gitignore (скрывать target/, node_modules/ и т. п.)',
     'graph.limits': 'лимиты скана',
     'graph.current': 'сейчас',
-    'graph.truncated': 'обрезано',
+    'graph.truncated': 'неполное дерево',
+    'graph.unavailable': 'связи недоступны',
+    'graph.partial': 'связи показаны частично',
+    'panel.sizeFailed': 'Подсчёт размеров прерван. {msg}',
+    'panel.tagsUnavailable': 'Не удалось загрузить теги',
     'graph.rebuild': 'Обновить',
     'graph.rebuild.title': 'Построить / обновить граф связей',
     'graph.hash': 'Хешировать',
@@ -215,6 +220,7 @@ export const STRINGS = {
     'topbar.lang': 'Interface language',
 
     // Status bar
+    'status.partial': 'Partial listing, skipped {n}',
     'status.selected': '{n} selected',
     'status.folders': '{n} folders',
     'status.files': '{n} files',
@@ -350,7 +356,11 @@ export const STRINGS = {
     'graph.gitignore.title': 'Respect .gitignore (hide target/, node_modules/, …)',
     'graph.limits': 'scan limits',
     'graph.current': 'current',
-    'graph.truncated': 'truncated',
+    'graph.truncated': 'incomplete tree',
+    'graph.unavailable': 'dependencies unavailable',
+    'graph.partial': 'partial dependencies',
+    'panel.sizeFailed': 'Size scan interrupted. {msg}',
+    'panel.tagsUnavailable': 'Could not load tags',
     'graph.rebuild': 'Refresh',
     'graph.rebuild.title': 'Build / refresh the relationship graph',
     'graph.hash': 'Hash',

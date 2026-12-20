@@ -1,3 +1,5 @@
+import { listing } from './listing.js';
+
 // Breadth-first directory scan for the radial graph.
 //
 // Builds a tree { name, path, dir, children } from the focus folder outward,
@@ -20,7 +22,7 @@ function isDirEntry(e) {
 }
 
 /**
- * @param {(path:string)=>Promise<Array>} listDir  returns FileEntry[]
+ * @param {(path:string)=>Promise<Array|Object>} listDir  listing with optional skip count
  * @param {string} rootPath
  * @param {object} opts  { maxDepth = 10, maxNodes = 10000, ignore }
  *   ignore(relPath, isDir) → true to skip an entry (folders are then not
@@ -43,12 +45,15 @@ export async function buildDirTree(listDir, rootPath, opts = {}) {
   const queue = [{ node: root, depth: 0, rel: '' }];
   while (queue.length) {
     const { node, depth: d, rel } = queue.shift();
-    if (d >= maxDepth) continue; // keep the folder, just don't expand deeper
+    if (d >= maxDepth) { truncated = true; continue; } // keep the folder, just don't expand deeper
 
     let entries;
     try {
-      entries = await listDir(node.path);
+      const result = listing(await listDir(node.path));
+      if (result.skipped) truncated = true;
+      entries = result.entries;
     } catch {
+      truncated = true;
       entries = [];
     }
 

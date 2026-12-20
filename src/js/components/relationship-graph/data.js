@@ -25,6 +25,8 @@ export const DataMixin = {
       if (seq !== this._scanSeq || !this._open) return; // stale or closed
 
       if (!res) {
+        this._counts = { files: 0, folders: 0, depth: 0, truncated: true };
+        this.updateLimits();
         this._nodes = [];
         this._byPath = new Map();
         this._edges = [];
@@ -33,6 +35,7 @@ export const DataMixin = {
       }
 
       this._counts = { files: res.files, folders: res.folders, depth: res.depth, truncated: res.truncated };
+      this._edges = [];
       this._nodes = radialLayout(res.root, { maxDepth: MAX_DEPTH, weighted: true });
       this._byPath = new Map();
       for (const n of this._nodes) {
@@ -87,12 +90,17 @@ export const DataMixin = {
       // at the last index build — which may be stale or empty if the user
       // hasn't triggered a full rebuild since editing files.
       await rebuildEdges(this._root);
+      if (seq !== this._scanSeq || !this._open) return;
       data = await fileGraph(files.slice(0, DEP_SEED_CAP), 1);
     } catch (err) {
-      console.error('[patina:graph] fetchDeps error:', err);
+      if (seq !== this._scanSeq || !this._open) return;
+      this._counts.depsFailed = true;
+      this.updateLimits();
       return;
     }
     if (seq !== this._scanSeq || !this._open) return;
+    this._counts.depsPartial = files.length > DEP_SEED_CAP;
+    this.updateLimits();
     const edges = [];
     for (const e of (data && data.edges) || []) {
       const a = this._byPath.get(e.src);

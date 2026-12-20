@@ -190,6 +190,7 @@ export class FilePanel extends Component {
         this.loadTags(pane.entries);
         // New folder: reset spinners from the previous recompute; pull sizes
         // from the index if already computed (otherwise folders show nothing).
+        this._sizeJob = null;
         this._dirComputing = false;
         this.loadDirSizes(pane.entries);
       }

@@ -7,9 +7,9 @@ import { getActiveTab } from './tabs.js';
 
 // Immutably update the active tab (we leave the other tabs alone — their
 // objects keep their references, so the re-render optimization keeps working).
-function updateActiveTab(store, updater) {
+function updateActiveTab(store, updater, tabId = store.getState().activeTabId) {
   store.setState((state) => ({
-    tabs: state.tabs.map((t) => (t.id === state.activeTabId ? updater(t) : t)),
+    tabs: state.tabs.map((t) => (t.id === tabId ? updater(t) : t)),
   }));
 }
 
@@ -21,11 +21,11 @@ export function getPane(state, side) {
 
 /* ── Actions ───────────────────────────────── */
 
-export function updatePane(store, side, patch) {
+export function updatePane(store, side, patch, tabId) {
   updateActiveTab(store, (tab) => ({
     ...tab,
     panes: { ...tab.panes, [side]: { ...tab.panes[side], ...patch } },
-  }));
+  }), tabId);
 }
 
 export function setActivePane(store, side) {
@@ -39,7 +39,7 @@ export function selectInPane(store, side, paths) {
 }
 
 /** Record a visited path; the "forward" tail is truncated (as in a browser). */
-export function recordHistory(store, side, path) {
+export function recordHistory(store, side, path, tabId) {
   updateActiveTab(store, (tab) => {
     const pane = tab.panes[side];
     if (pane.history[pane.historyIndex] === path) return tab; // already here
@@ -52,7 +52,7 @@ export function recordHistory(store, side, path) {
         [side]: { ...pane, history, historyIndex: history.length - 1 },
       },
     };
-  });
+  }, tabId);
 }
 
 /** Shift the position in history; return the destination path or null. */
